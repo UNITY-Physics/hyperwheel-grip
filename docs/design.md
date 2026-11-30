@@ -53,7 +53,9 @@ separate read-only service (`hyperwheel dashboard`):
   Orthanc reports the study stable, it is routed by its login: no routing
   entry means it is deleted from Orthanc and never uploaded; a routed study's
   DICOM is copied into the staging area unchanged and hashed, the checks run,
-  and the study is ready to upload.
+  and the study is ready to upload. A routed study still receiving after an
+  hour with no word from Orthanc (its stable timer is lost if Orthanc
+  restarts) is handled as stable then. An unrouted one is left for Orthanc.
 - **Raw-data pull** (`rawpull.py`) reads the scanner's RRDF folders over SSH
   and applies the rule below. The scanner doesn't offer SFTP, so it lists
   folders with `ls` and downloads with the SCP protocol (`scp -f`), as the old

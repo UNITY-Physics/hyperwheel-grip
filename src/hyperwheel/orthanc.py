@@ -22,6 +22,7 @@ class Orthanc(Protocol):
     def instance_tags(self, instance_id: str) -> dict[str, Any]: ...
     def instance_file(self, instance_id: str) -> bytes: ...
     def study_instances(self, study_id: str) -> list[str]: ...
+    def find_studies(self, study_uid: str) -> list[str]: ...
     def delete_instance(self, instance_id: str) -> None: ...
     def delete_study(self, study_id: str) -> None: ...
 
@@ -65,6 +66,17 @@ class OrthancClient:
     def study_instances(self, study_id: str) -> list[str]:
         body = self._get(f"/studies/{quote_path(study_id)}/instances").json()
         return [i["ID"] for i in body if isinstance(i, dict) and isinstance(i.get("ID"), str)]
+
+    def find_studies(self, study_uid: str) -> list[str]:
+        """Orthanc's IDs for the studies with this StudyInstanceUID (one, unless Patient IDs differ)."""
+        try:
+            r = self.session.post(self.base_url + "/tools/lookup", data=study_uid, timeout=self.timeout_s)
+        except (requests.ConnectionError, requests.Timeout) as e:
+            raise OrthancError(f"Orthanc did not answer ({type(e).__name__})") from None
+        if r.status_code != 200:
+            raise OrthancError(f"Orthanc POST /tools/lookup: HTTP {r.status_code}")
+        return [i["ID"] for i in r.json()
+                if isinstance(i, dict) and i.get("Type") == "Study" and isinstance(i.get("ID"), str)]
 
     def delete_instance(self, instance_id: str) -> None:
         self._delete(f"/instances/{quote_path(instance_id)}")
