@@ -265,6 +265,7 @@ class Viewer:
             protocol_version = "HTTP/1.1"
             server_version = "Hyperwheel"
             sys_version = ""
+            timeout = 120  # a connection left open by a device that went away is closed, not kept for good
 
             def log_message(self, *args):
                 pass
@@ -482,12 +483,22 @@ class Server(ThreadingHTTPServer):
         reach.allow_unassigned_address(self.socket)  # the hotspot's address may not be up yet
         super().server_bind()
 
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, (ssl.SSLError, ConnectionError, TimeoutError)):
+            # A device that failed the HTTPS handshake, went away or said nothing: one line, no traceback.
+            log.info("connection from %s ended: %s", client_address[0], type(error).__name__)
+            return
+        super().handle_error(request, client_address)
+
 
 def make_server(viewer: Viewer, address: str, port: int, context: ssl.SSLContext | None) -> Server:
     """``context`` None is plain HTTP: only for 127.0.0.1 (``listeners``) and tests."""
     server = Server((address, port), viewer.handler())
     if context is not None:
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        # The handshake then happens in each request's own thread, not in the one thread that accepts
+        # connections, so a device that connects and says nothing can't hold everyone else up.
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     return server
 
 
