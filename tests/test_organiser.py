@@ -315,3 +315,70 @@ def test_a_re_sent_study_that_never_finishes_arriving_for_a_dataset_raises_an_al
     organiser(env).follow()
     assert env.store.study_by_uid(uid).state == "ready"
     assert not [f for f in env.store.open_flags() if f.code == "SENT_AGAIN_UNFINISHED"]
+
+
+def test_a_two_part_send_whose_stable_change_meets_an_upload_still_finishes(env):
+    """Part 2 arrives while part 1 uploads. When it's stable, a confirmed part-1 image is deleted from Orthanc
+    between the listing and the reading: that image is skipped, not the whole study."""
+    uid = scan(env, n=2)
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    first = [f.orthanc_instance_id for f in env.store.files(study.id, kind="dicom")]
+    env.store.move_study(study.id, "uploading")
+    env.orthanc.receive(make_dicom(uid, generate_uid(), acq="141317", description="T2 SAG")[1])  # part 2
+    organiser(env).follow()
+    assert env.store.study(study.id).state == "receiving"
+    env.orthanc.stable(uid)
+    listing = env.orthanc.study_instances
+
+    def upload_deletes_one(sid):
+        out = listing(sid)
+        env.orthanc.delete_instance(first[0])
+        return out
+
+    env.orthanc.study_instances = upload_deletes_one
+    organiser(env).follow()
+    study = env.store.study(study.id)
+    assert study.state == "ready"
+    assert len(env.store.files(study.id, kind="dicom")) == 3  # the part-2 image is staged
+
+
+def test_a_routed_study_orthanc_never_calls_stable_is_handled_as_stable_after_an_hour(env):
+    """Orthanc's stable timer is lost when it restarts mid-exam, so its StableStudy never comes."""
+    from hyperwheel.organiser import STUCK_S
+    uid = scan(env, stable=False)
+    organiser(env).follow()
+    organiser(env).housekeeping()
+    assert env.store.study_by_uid(uid).state == "receiving"
+    env.advance(STUCK_S + 1)
+    organiser(env).housekeeping()
+    study = env.store.study_by_uid(uid)
+    assert study.state == "ready" and study.project == PROJECT
+    assert len(env.store.files(study.id, kind="dicom")) == 3
+
+
+def test_an_unrouted_study_orthanc_never_calls_stable_is_left_alone(env):
+    """Only routed studies are finished this way: nothing is deleted without Orthanc saying it's complete."""
+    from hyperwheel.organiser import STUCK_S
+    uid = scan(env, stable=False, operators="hospital/clinical")
+    organiser(env).follow()
+    env.advance(STUCK_S + 1)
+    organiser(env).housekeeping()
+    assert env.store.study_by_uid(uid).state == "receiving"
+    assert env.orthanc.deleted_studies == []
+
+
+def test_orthanc_finds_a_study_by_its_uid():
+    from hyperwheel.orthanc import OrthancClient
+
+    class Session:
+        auth = None
+
+        def post(self, url, data, timeout):
+            self.sent = (url, data)
+            return type("R", (), {"status_code": 200, "json": lambda self: [
+                {"ID": "abc", "Type": "Study", "Path": "/studies/abc"}, {"ID": "x", "Type": "Series"}]})()
+
+    session = Session()
+    assert OrthancClient("http://127.0.0.1:8042", session=session).find_studies("1.2.3") == ["abc"]
+    assert session.sent == ("http://127.0.0.1:8042/tools/lookup", "1.2.3")

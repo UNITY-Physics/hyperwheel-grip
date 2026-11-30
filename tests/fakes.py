@@ -77,6 +77,10 @@ class FakeOrthanc:
             raise OrthancNotFound(sid)
         return list(self.studies[sid])
 
+    def find_studies(self, study_uid: str) -> list[str]:
+        sid = self.study_id(study_uid)
+        return [sid] if sid in self.studies else []
+
     def delete_instance(self, iid: str) -> None:
         if self.fail:
             raise OrthancError("Orthanc did not answer (ConnectionError)")

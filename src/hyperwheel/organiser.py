@@ -29,13 +29,12 @@ from .ids import login_from_operators_name, is_uid
 from .orthanc import Orthanc, OrthancError, OrthancNotFound
 from .state import Store, Study
 
-# An unrouted session sent again with no word from Orthanc for this long isn't arriving any more.
+# A session with no word from Orthanc for this long isn't arriving any more.
 STUCK_S = 3600
 
 log = logging.getLogger("hyperwheel.organiser")
 
 CURSOR = "orthanc_changes"
-_ROUTED_ACTIVE = ("checking", "held", "ready", "uploading", "uploaded", "archived")
 
 
 class Organiser:
@@ -121,7 +120,10 @@ class Organiser:
     def on_stable_study(self, orthanc_study_id: str) -> None:
         instances: list[tuple[str, InstanceInfo]] = []
         for iid in self.orthanc.study_instances(orthanc_study_id):
-            info = instance_info(self.orthanc.instance_tags(iid))
+            try:
+                info = instance_info(self.orthanc.instance_tags(iid))
+            except OrthancNotFound:
+                continue  # uploaded and deleted from Orthanc since the listing: the rest of the study still counts
             if self._uids_ok(info, iid):
                 instances.append((iid, info))
         if not instances:
@@ -184,7 +186,10 @@ class Organiser:
         if study.project is None:
             study = self.store.update_study(study.id, project=project.name)
         for iid, info in instances:
-            self._stage(study, project, iid, info)
+            try:
+                self._stage(study, project, iid, info)
+            except OrthancNotFound:
+                log.info("study %s: instance %s no longer in Orthanc, skipped", uid, iid)
 
         if study.state == "stable":
             study = self.store.move_study(study.id, "checking")
@@ -236,7 +241,8 @@ class Organiser:
     # ---- housekeeping --------------------------------------------------------------
 
     def housekeeping(self) -> None:
-        """Retry purges that failed, archive studies past the watch period, and clear retired raw-data flags."""
+        """Retry purges that failed, archive studies past the watch period, clear retired raw-data flags, and
+        finish routed studies Orthanc never said were stable."""
         if cleared := checks.clear_retired_flags(self.store):
             log.info("cleared %d RRDF flag(s) from an earlier release. The Pi no longer raises them", cleared)
         for study in self.store.studies(states=("unrouted",)):
@@ -256,6 +262,18 @@ class Organiser:
                 # Nothing of this study is left on the Pi; keep no patient data either.
                 self.store.move_study(study.id, "archived", patient_id=None, patient_name=None, patient_sex=None,
                                       patient_birth_date=None)
+        for study in self.store.studies(states=("receiving",)):
+            routed = study.project or self.routing.project_for_login(login_from_operators_name(study.operators_name))
+            if routed and self.clock() - study.updated_at > STUCK_S:
+                # Orthanc's stable timer is lost if it restarts, and a stable study is skipped if an image of it
+                # is deleted while it's read: handle it as stable now, so it's uploaded and its RRDF pulled.
+                log.warning("study %s: still receiving after %d min with no word from Orthanc. Handling it as "
+                            "complete", study.study_uid, STUCK_S // 60)
+                try:
+                    for orthanc_id in self.orthanc.find_studies(study.study_uid):
+                        self.on_stable_study(orthanc_id)
+                except OrthancError as e:
+                    log.error("study %s: Orthanc didn't answer (%s). Will try again", study.study_uid, e)
 
 
 def _iso(when) -> str | None:
