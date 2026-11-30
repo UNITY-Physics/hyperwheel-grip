@@ -64,6 +64,10 @@ timeout_s = 30
      "channel must be dev or stable"),
     ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\n[updates]\n'
      'url = "http://releases.example"', r"\[updates\].url: must be https"),
+    ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\n[updates]\n'
+     'url = "https://releases.example:44x/"', r"\[updates\].url: the port isn't a port number"),
+    ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\n[updates]\n'
+     'url = "https://releases.example:0/"', r"\[updates\].url: the port isn't a port number"),
 ])
 def test_bad_site_settings(tmp_path, text, message):
     with pytest.raises(ConfigError, match=message):
