@@ -81,6 +81,9 @@ def _main(argv: list[str]) -> int:
         return 2
 
     if args.command == "run":
+        # A test release only, never merged: its service stops at once, so the update must roll back.
+        print("0.1.27 is a deliberately broken test release. Stopping.", file=sys.stderr)
+        return 1
         from .service import AlreadyRunning, Service
         service = Service(site, routing)
         try:
