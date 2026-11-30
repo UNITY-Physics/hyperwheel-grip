@@ -341,6 +341,7 @@ def test_a_datamanager_password_set_before_is_kept_unless_asked(pi):
     (('update_channel = "stable"', 'update_channel = "beta"'), "channel must be dev or stable"),
     (('update_channel = "stable"', 'update_channel = "pilot"'), "pilot channel is retired"),
     (("https://grip.example.org/api\"\ntoken", "http://grip.example.org/api\"\ntoken"), "must be https://"),
+    (("https://grip.example.org/api\"\ntoken", "https://grip.example.org:44x/api\"\ntoken"), "port isn't a port number"),
     (("schema_version = 1", "schema_version = 1\nsite_name = \"x\""), "settings setup doesn't know: site_name"),
 ])
 def test_a_wrong_site_file_is_explained_and_another_can_be_pasted(pi, change, says):
