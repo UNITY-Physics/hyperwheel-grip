@@ -241,7 +241,10 @@ def same_origin(origin: str | None, host: str | None) -> bool:
 
 def safe_next(target: str) -> str:
     """Where to go after signing in: a path on this Pi, never another site."""
-    if not target.startswith("/") or target.startswith("//") or "\\" in target or target.startswith(LOGIN):
+    # Printable ASCII only: browsers drop tabs and newlines, so "/<tab>/elsewhere" would become "//elsewhere",
+    # and a line break would end up in the reply's headers.
+    if (not re.fullmatch(r"/[!-~]*", target) or target.startswith("//") or "\\" in target
+            or target.startswith(LOGIN)):
         return "/ui/app/"
     return target
 

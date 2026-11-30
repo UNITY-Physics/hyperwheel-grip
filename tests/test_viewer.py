@@ -166,7 +166,7 @@ def test_anything_that_changes_something_is_refused(method, path):
 def test_after_signing_in_it_goes_only_to_this_pi():
     assert safe_next("/ui/app/#/study?id=1") == "/ui/app/#/study?id=1"
     for target in ("https://elsewhere.example", "//elsewhere.example/x", "/\\elsewhere", "ui/app",
-                   "/hyperwheel/sign-in"):
+                   "/hyperwheel/sign-in", "/\t/elsewhere.example", "/\r\nSet-Cookie: x=1", "/ui/\u00e9", "/ui app"):
         assert safe_next(target) == "/ui/app/"
 
 
