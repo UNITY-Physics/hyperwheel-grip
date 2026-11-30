@@ -421,3 +421,19 @@ def test_https_with_the_pis_certificate_and_its_fingerprint(tmp_path, shadow):
 def test_plain_http_only_on_the_pi_itself():
     assert viewer.listeners() == [("127.0.0.1", 8443, True), ("192.168.99.1", 8443, True), ("127.0.0.1", 8442, False)]
     assert all(address == "127.0.0.1" for address, _, tls in viewer.listeners() if not tls)
+
+
+def test_guesses_sent_together_are_slowed_down_too(gate):
+    """Tries sent at once all pass the first check while they queue: only one may be checked, the rest wait."""
+    results = []
+    start = threading.Barrier(20)
+
+    def guess():
+        start.wait()
+        results.append(gate.check("192.168.99.20", "admin", "guess-guess-guess")[0])
+    threads = [threading.Thread(target=guess) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count("wrong") == 1 and results.count("wait") == 19
