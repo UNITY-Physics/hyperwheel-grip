@@ -9,6 +9,7 @@ import http.client
 import json
 import logging
 import shutil
+import socket
 import ssl
 import sys
 import threading
@@ -394,11 +395,12 @@ def test_https_with_the_pis_certificate_and_its_fingerprint(tmp_path, shadow):
     v = Viewer(gate=Gate(hashes=SystemHashes(shadow), clock=Clock()), orthanc_login=lambda: ORTHANC_LOGIN)
     server = viewer.make_server(v, "127.0.0.1", 0, viewer.tls_context(cert, key))
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    silent = socket.create_connection(("127.0.0.1", server.server_address[1]))  # connects, never says a word
     try:
         client = ssl.create_default_context(cafile=str(cert))
-        conn = http.client.HTTPSConnection("127.0.0.1", server.server_address[1], context=client, timeout=10)
+        conn = http.client.HTTPSConnection("127.0.0.1", server.server_address[1], context=client, timeout=5)
         conn.request("GET", "/hyperwheel/sign-in")
-        assert conn.getresponse().status == 200
+        assert conn.getresponse().status == 200  # not held up by it
         der = conn.sock.getpeercert(binary_form=True)
         conn.close()
         old = ssl.create_default_context(cafile=str(cert))
@@ -408,6 +410,7 @@ def test_https_with_the_pis_certificate_and_its_fingerprint(tmp_path, shadow):
             http.client.HTTPSConnection("127.0.0.1", server.server_address[1], context=old, timeout=10).request(
                 "GET", "/")
     finally:
+        silent.close()
         server.shutdown()
     import hashlib
     expected = hashlib.sha256(der).hexdigest().upper()
