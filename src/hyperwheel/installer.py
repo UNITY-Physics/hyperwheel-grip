@@ -252,16 +252,14 @@ class Installer:
         plugins = []
         if (target / "release" / "oe2" / "libOrthancExplorer2.so").exists():
             plugins.append(f"/opt/hyperwheel/releases/{target.name}/release/oe2/libOrthancExplorer2.so")
-        (target / "orthanc.json").write_text(json.dumps(orthanc_json(plugins), indent=2) + "\n")
-        (target / "orthanc.json").chmod(0o644)
+        write_durably(target / "orthanc.json", json.dumps(orthanc_json(plugins), indent=2) + "\n")
 
     def units(self) -> None:
         self.layout.units.mkdir(parents=True, exist_ok=True)
         for name, text in UNITS.items():
             path = self.layout.units / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text.replace("@USER@", self.service_user))
-            path.chmod(0o644)
+            write_durably(path, text.replace("@USER@", self.service_user))
         self.say("Systemd units: written (hyperwheel, hyperwheel-dashboard, hyperwheel-connect, hyperwheel-viewer, "
                  "hyperwheel-firewall, hyperwheel-update and its timer, Orthanc's settings drop-in).")
         # The hyperwheel command (status, doctor, update ...), always the current release's.
@@ -325,9 +323,10 @@ class Installer:
         if self.grip_address():
             added.append("site.toml ([grip], the GRIP address this Pi already used)")
         link = self.layout.orthanc_conf / "hyperwheel.json"
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to("/opt/hyperwheel/current/orthanc.json")
+        if not (link.is_symlink() and os.readlink(link) == "/opt/hyperwheel/current/orthanc.json"):
+            # Replaced in one step: a power cut never leaves Orthanc without Hyperwheel's settings.
+            _atomic_link(link, "/opt/hyperwheel/current/orthanc.json")
+            sync_folder(link.parent)
         if added:
             self.say(f"Site settings added where missing: {', '.join(added)}.")
         just_added = {a.split(" ")[0] for a in added}
@@ -399,8 +398,7 @@ class Installer:
         if path.is_file() and path.read_text() == SSHD_SETTINGS:
             return
         old = path.read_text() if path.is_file() else None
-        path.write_text(SSHD_SETTINGS)
-        path.chmod(0o644)
+        write_durably(path, SSHD_SETTINGS)
         if self.image:
             return  # checked in CI, since the image has no host keys yet
         try:
@@ -408,8 +406,9 @@ class Installer:
         except InstallError as e:
             if old is None:
                 path.unlink()
+                sync_folder(path.parent)
             else:
-                path.write_text(old)
+                write_durably(path, old)
             self.say(f"SSH settings: not changed, because sshd didn't accept them ({e}).")
             return
         self.run(["systemctl", "reload", "ssh"])
@@ -607,6 +606,19 @@ def write_sudo_rule(layout: Layout, set_up: bool, run: Callable[..., str]) -> bo
     os.replace(tmp, path)
     sync_folder(folder)
     return True
+
+
+def write_durably(path: Path, text: str, mode: int = 0o644) -> None:
+    """Replace a file so that a power cut leaves the old one or the new one, never a half-written one:
+    a temporary file, synced, renamed into place, and the rename synced."""
+    tmp = path.with_name(f".{path.name}.new")
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.chmod(mode)
+    os.replace(tmp, path)
+    sync_folder(path.parent)
 
 
 def sync_folder(folder: Path) -> None:
