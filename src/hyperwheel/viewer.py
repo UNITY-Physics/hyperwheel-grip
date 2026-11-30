@@ -165,21 +165,26 @@ class Gate:
         if not self.one_at_a_time.acquire(timeout=CHECK_QUEUE_S):
             return "busy", 0.0
         try:
+            # Again, now it's this one's turn: tries sent together all passed the check above while
+            # they queued, and only the one ahead has recorded its failure since.
+            left = self.wait_left(address)
+            if left > 0:
+                return "wait", left
             hashed = self.hashes.hash_of(account) if account in ACCOUNTS else None
             password = password[:MAX_PASSWORD]
             ok = self.hashes.matches(password, hashed or _nobody()) and hashed is not None
+            with self.lock:
+                if ok:
+                    self.failures.pop(address, None)
+                    return "ok", 0.0
+                count = self.failures.get(address, (0, 0.0))[0] + 1
+                wait = min(FIRST_WAIT_S * 2 ** (count - 1), LONGEST_WAIT_S)
+                self.failures[address] = (count, self.clock() + wait)
+                if len(self.failures) > 1024:  # forget the oldest
+                    for old in sorted(self.failures, key=lambda a: self.failures[a][1])[:512]:
+                        del self.failures[old]
         finally:
             self.one_at_a_time.release()
-        with self.lock:
-            if ok:
-                self.failures.pop(address, None)
-                return "ok", 0.0
-            count = self.failures.get(address, (0, 0.0))[0] + 1
-            wait = min(FIRST_WAIT_S * 2 ** (count - 1), LONGEST_WAIT_S)
-            self.failures[address] = (count, self.clock() + wait)
-            if len(self.failures) > 1024:  # forget the oldest
-                for old in sorted(self.failures, key=lambda a: self.failures[a][1])[:512]:
-                    del self.failures[old]
         who = account if account in ACCOUNTS else "an account that isn't one of this Pi's"
         log.warning("Viewer: a wrong password for %s from %s (%d in a row).", who, address, count)
         return "wrong", wait
