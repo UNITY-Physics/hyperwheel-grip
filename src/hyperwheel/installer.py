@@ -587,7 +587,10 @@ def write_sudo_rule(layout: Layout, set_up: bool, run: Callable[..., str]) -> bo
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / ".hyperwheel.new"  # sudo skips files with a dot in the name
     tmp.unlink(missing_ok=True)
-    tmp.write_text(text)
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     tmp.chmod(0o440)
     try:
         run(["visudo", "-c", "-q", "-f", str(tmp)])
@@ -596,7 +599,17 @@ def write_sudo_rule(layout: Layout, set_up: bool, run: Callable[..., str]) -> bo
         raise InstallError(f"the data-manager sudo rule didn't pass visudo's check, so sudo was left as it "
                            f"was ({e})") from None
     os.replace(tmp, path)
+    sync_folder(folder)
     return True
+
+
+def sync_folder(folder: Path) -> None:
+    """Make a rename in this folder reach the disk (the file itself is synced before it's renamed)."""
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _atomic_link(link: Path, target: str) -> None:

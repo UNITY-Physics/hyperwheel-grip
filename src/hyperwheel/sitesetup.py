@@ -65,7 +65,7 @@ from .accounts import ADMIN_GROUP, Accounts
 from .adminpw import AdminError, AdminPassword
 from .config import ConfigError, Routing, SiteConfig, is_time_zone_name, load_routing, load_site
 from .installer import (DATA_MANAGER, SETUP_DONE, SETUP_PROGRESS, InstallError, Layout, is_set_up,
-                        write_sudo_rule)
+                        sync_folder, write_sudo_rule)
 from .datasetscmd import Console
 from .rawpull import LoginRefused, ScannerError
 from .release import RETIRED_CHANNELS
@@ -419,6 +419,7 @@ class Setup:
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+        sync_folder(path.parent)  # the rename itself, so a power cut right after setup can't undo it
 
     # ---- 1. the site file ----
 
