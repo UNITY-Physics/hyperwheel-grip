@@ -557,6 +557,10 @@ def test_a_power_cut_mid_write_leaves_the_old_file_whole(tmp_path, monkeypatch):
     monkeypatch.undo()
     inst.write_durably(path, "new unit\n")
     assert path.read_text() == "new unit\n" and mode(path) == 0o644 and not list(tmp_path.glob(".*.new"))
+    synced = []
+    monkeypatch.setattr(inst, "sync_folder", synced.append)
+    inst.write_durably(path, "newer unit\n")
+    assert synced == [tmp_path]  # the rename too
 
 
 def test_orthanc_settings_and_every_unit_are_written_durably(tmp_path, key, signers, pi, monkeypatch):
@@ -566,6 +570,10 @@ def test_orthanc_settings_and_every_unit_are_written_durably(tmp_path, key, sign
     real = inst.write_durably
     monkeypatch.setattr(inst, "write_durably", lambda path, text, mode=0o644: (written.append(path.name),
                                                                                 real(path, text, mode)))
+    root, _ = pi
+    (root / "etc/ssh/sshd_config.d").mkdir(parents=True)
     installer(make_release(tmp_path, key), signers, pi).install()
-    assert "orthanc.json" in written
+    assert "orthanc.json" in written and "05-hyperwheel.conf" in written  # the sshd drop-in too
     assert {Path(name).name for name in inst.UNITS} <= set(written)
+    link = root / "etc/hyperwheel/orthanc.d/hyperwheel.json"
+    assert os.readlink(link) == "/opt/hyperwheel/current/orthanc.json"

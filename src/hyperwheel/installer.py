@@ -323,9 +323,10 @@ class Installer:
         if self.grip_address():
             added.append("site.toml ([grip], the GRIP address this Pi already used)")
         link = self.layout.orthanc_conf / "hyperwheel.json"
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to("/opt/hyperwheel/current/orthanc.json")
+        if not (link.is_symlink() and os.readlink(link) == "/opt/hyperwheel/current/orthanc.json"):
+            # Replaced in one step: a power cut never leaves Orthanc without Hyperwheel's settings.
+            _atomic_link(link, "/opt/hyperwheel/current/orthanc.json")
+            sync_folder(link.parent)
         if added:
             self.say(f"Site settings added where missing: {', '.join(added)}.")
         just_added = {a.split(" ")[0] for a in added}
@@ -405,6 +406,7 @@ class Installer:
         except InstallError as e:
             if old is None:
                 path.unlink()
+                sync_folder(path.parent)
             else:
                 write_durably(path, old)
             self.say(f"SSH settings: not changed, because sshd didn't accept them ({e}).")
