@@ -45,7 +45,7 @@ timeout_s = 30
 """))
     assert site.phantom_patient_id == "PH-0001"
     assert site.upload.timeout_s == 30.0
-    assert site.updates.channel == "stable"  # every Pi but the dev Pi and the pilot site
+    assert site.updates.channel == "stable"  # every Pi but the dev Pi
     assert site.updates.url == "https://github.com/UNITY-Physics/hyperwheel-grip/releases/download"
 
 
@@ -61,7 +61,7 @@ timeout_s = 30
     ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\nphantom_patient_id = " "',
      "phantom"),
     ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\n[updates]\nchannel = "beta"',
-     "channel must be dev, pilot or stable"),
+     "channel must be dev or stable"),
     ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\n[updates]\n'
      'url = "http://releases.example"', r"\[updates\].url: must be https"),
 ])

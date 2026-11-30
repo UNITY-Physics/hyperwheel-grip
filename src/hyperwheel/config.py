@@ -112,7 +112,7 @@ class DashboardSettings:
 
 @dataclass(frozen=True)
 class UpdateSettings:
-    # Which releases this Pi takes: dev (the dev Pi), pilot (the pilot site) or stable.
+    # Which releases this Pi takes: dev (the dev Pi) or stable (every site). pilot is retired, still read.
     channel: str = "stable"
     # Where releases and channel files are published (GitHub Releases downloads).
     url: str = "https://github.com/UNITY-Physics/hyperwheel-grip/releases/download"
@@ -288,7 +288,7 @@ def load_site(path: Path) -> SiteConfig:
     region = check_region(grip_data["region"], f"{where} [grip].region") if "region" in grip_data else None
     updates = _section(UpdateSettings, data.get("updates", {}), f"{where} [updates]")
     if updates.channel not in ("dev", "pilot", "stable"):
-        raise ConfigError(f"{where} [updates].channel must be dev, pilot or stable")
+        raise ConfigError(f"{where} [updates].channel must be dev or stable")
 
     phantom = data.get("phantom_patient_id")
     if phantom is not None and (not isinstance(phantom, str) or not phantom.strip()):

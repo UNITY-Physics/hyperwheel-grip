@@ -14,8 +14,7 @@ site = "site-a"
 time_zone = "Europe/London"
 wifi_country = "GB"
 
-# Which releases this Pi takes: stable (every site), pilot (the pilot site)
-# or dev (the dev Pi only).
+# Which releases this Pi takes: stable (every site) or dev (the dev Pi only).
 update_channel = "stable"
 
 # The Patient ID this site uses for phantom scans. Leave out to skip the

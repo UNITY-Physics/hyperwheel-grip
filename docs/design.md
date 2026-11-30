@@ -242,7 +242,8 @@ Keys never go in the image, the repository, logs or process arguments.
 Signed, versioned releases published on GitHub, pulled by each Pi without
 credentials. Each release pins every dependency (Python wheels with hashes,
 the arm64 Orthanc Explorer 2 plugin, OS packages as `.deb` files when needed).
-Channels (`dev`, `pilot`, `stable`) name the version each group of Pis runs.
+Channels name the version each group of Pis runs: `dev` (the dev Pi) and `stable`
+(every site). A release goes to `dev` first, then to `stable`.
 The updater (`hyperwheel update`, run by a timer every 6 hours) checks the
 channel file and the release's signature and files, waits until nothing is
 arriving from the scanner, installs with the release's own `install.sh`,

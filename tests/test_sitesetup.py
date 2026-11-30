@@ -338,7 +338,8 @@ def test_a_datamanager_password_set_before_is_kept_unless_asked(pi):
     (("Europe/London", "Europe/Atlantis"), "isn't a time zone this Pi knows"),
     (('"GB"', '"UK"'), "isn't a two-letter country code"),
     (('StudyOne]\nlogins = ["study_one"]', 'StudyOne]\nlogins = ["Study One"]'), "must be lower case letters"),
-    (('update_channel = "stable"', 'update_channel = "beta"'), "channel must be dev, pilot or stable"),
+    (('update_channel = "stable"', 'update_channel = "beta"'), "channel must be dev or stable"),
+    (('update_channel = "stable"', 'update_channel = "pilot"'), "pilot channel is retired"),
     (("https://grip.example.org/api\"\ntoken", "http://grip.example.org/api\"\ntoken"), "must be https://"),
     (("schema_version = 1", "schema_version = 1\nsite_name = \"x\""), "settings setup doesn't know: site_name"),
 ])

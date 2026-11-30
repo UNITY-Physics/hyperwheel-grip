@@ -37,7 +37,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "src"))
 
 from hyperwheel import passwords  # noqa: E402
-from hyperwheel.release import (ADMIN_FILE, ADMIN_SIGNATURE, ADMIN_TAG, CHANNEL_FILE,  # noqa: E402
+from hyperwheel.release import (ADMIN_FILE, ADMIN_SIGNATURE, ADMIN_TAG, CHANNEL_FILE, RETIRED_CHANNELS,  # noqa: E402
                                 CHANNEL_SIGNATURE, CHANNELS, MANIFEST, SIGNATURE, AdminFile, Channel, ReleaseError,
                                 parse_admin, sha256_file, verify_admin, verify_channel, verify_release)
 
@@ -118,6 +118,8 @@ def cmd_channel(args) -> int:
         channel, signer = verify_channel(args.folder, args.signers)
     except ReleaseError as e:
         return fail(str(e))
+    if channel.channel in RETIRED_CHANNELS:
+        return fail(f"the {channel.channel} channel is retired. Releases go to dev, then stable")
     if not args.dry_run:
         try:
             assets = json.loads(gh(["release", "view", f"v{channel.version}", "--json", "assets"], False))["assets"]
@@ -232,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--dry-run", action="store_true")
     f = sub.add_parser("channel-file")
     f.add_argument("tar", type=Path)
-    f.add_argument("--channel", choices=CHANNELS, required=True)
+    f.add_argument("--channel", choices=[c for c in CHANNELS if c not in RETIRED_CHANNELS], required=True)
     f.add_argument("--out", type=Path, default=REPO / "dist" / "channels")
     c = sub.add_parser("channel")
     c.add_argument("folder", type=Path)

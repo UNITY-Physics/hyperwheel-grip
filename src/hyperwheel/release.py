@@ -35,6 +35,7 @@ MANIFEST = "manifest.json"
 SIGNATURE = "manifest.json.sig"
 FLAGS = ("orthanc_db_change", "kernel_or_firmware", "manual_only")
 CHANNELS = ("dev", "pilot", "stable")
+RETIRED_CHANNELS = ("pilot",)  # still read where it's set, never chosen or published to again
 _VERSION = re.compile(r"\d+\.\d+\.\d+")
 _PATH_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~-]*")
 _SHA256 = re.compile(r"[0-9a-f]{64}")

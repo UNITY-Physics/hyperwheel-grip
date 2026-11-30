@@ -58,8 +58,8 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from .installer import Layout, _atomic_link
-from .release import (CHANNELS, CHANNEL_FILE, CHANNEL_SIGNATURE, MANIFEST, Channel, ReleaseError, sha256_file,
-                      verify_channel, verify_release, version_key)
+from .release import (CHANNELS, CHANNEL_FILE, CHANNEL_SIGNATURE, MANIFEST, RETIRED_CHANNELS, Channel, ReleaseError,
+                      sha256_file, verify_channel, verify_release, version_key)
 
 log = logging.getLogger("hyperwheel.updater")
 
@@ -587,8 +587,10 @@ def set_channel(site_toml: Path, channel: str) -> str:
     leaves the old file or the new one). Returns what happened, in plain words."""
     from .config import ConfigError, load_site
 
+    if channel in RETIRED_CHANNELS:
+        raise UpdateError(f"the {channel} channel is retired. Use dev or stable")
     if channel not in CHANNELS:
-        raise UpdateError(f"there's no channel {channel!r}. Use dev, pilot or stable")
+        raise UpdateError(f"there's no channel {channel!r}. Use dev or stable")
     if not site_toml.exists():
         raise UpdateError("this Pi isn't set up yet, so it has no site settings to change")
     try:
@@ -800,7 +802,7 @@ def main(argv: list[str], paths: Paths | None = None) -> int:
     sub.add_parser("release-hold", help="let this Pi take updates again")
     sub.add_parser("status", help="show the last update check")
     c = sub.add_parser("channel", help="take releases from another channel")
-    c.add_argument("name", choices=CHANNELS)
+    c.add_argument("name", choices=CHANNELS)  # a retired one gets set_channel's own message
     args = ap.parse_args(argv)
     paths = paths or Paths()
 

@@ -111,18 +111,28 @@ def packed_release(tmp: Path, key: Path, signers: Path) -> Path:
 
 def test_publish_writes_a_channel_file_for_a_checked_release(tmp_path, key, signers):
     tar = packed_release(tmp_path, key, signers)
-    r = tool("tools/release/publish.py", "--signers", str(signers), "channel-file", "--channel", "pilot",
+    r = tool("tools/release/publish.py", "--signers", str(signers), "channel-file", "--channel", "stable",
              str(tar), "--out", str(tmp_path / "channels"))
     assert r.returncode == 0, r.stderr
-    written = tmp_path / "channels" / "pilot"
+    written = tmp_path / "channels" / "stable"
     ch = parse_channel((written / CHANNEL_FILE).read_text())
-    assert (ch.channel, ch.version, ch.tar, ch.tar_size) == ("pilot", "0.1.0", tar.name, tar.stat().st_size)
+    assert (ch.channel, ch.version, ch.tar, ch.tar_size) == ("stable", "0.1.0", tar.name, tar.stat().st_size)
     assert not (written / CHANNEL_SIGNATURE).exists() and "ssh-keygen -Y sign" in r.stdout
     subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", NAMESPACE, str(written / CHANNEL_FILE)],
                    check=True, capture_output=True)
     r = tool("tools/release/publish.py", "--signers", str(signers), "channel", str(written), "--dry-run")
     assert r.returncode == 0, r.stderr
-    assert "release upload channel-pilot" in r.stdout and "--clobber" in r.stdout
+    assert "release upload channel-stable" in r.stdout and "--clobber" in r.stdout
+
+
+def test_nothing_new_goes_to_the_retired_pilot_channel(tmp_path, key, signers):
+    tar = packed_release(tmp_path, key, signers)
+    r = tool("tools/release/publish.py", "--signers", str(signers), "channel-file", "--channel", "pilot",
+             str(tar), "--out", str(tmp_path / "channels"))
+    assert r.returncode != 0 and not (tmp_path / "channels" / "pilot").exists()
+    old = signed(tmp_path, key, channel("pilot", "0.1.0"), folder="old")  # a pilot file signed before it was retired
+    r = tool("tools/release/publish.py", "--signers", str(signers), "channel", str(old), "--dry-run")
+    assert r.returncode != 0 and "retired" in r.stderr and "release upload" not in r.stdout
 
 
 def test_publish_refuses_a_release_that_does_not_verify(tmp_path, key, signers):
