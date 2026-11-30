@@ -654,8 +654,9 @@ signer is accepted.
    nothing has changed: the Pi stays on its release and that version isn't
    tried again.
 4. **Health check** (up to 3 minutes): Orthanc runs and answers, Hyperwheel
-   runs and has written its heartbeat since the switch, and the Upload
-   Monitor answers. If not, roll back.
+   runs and has written its heartbeat since `install.sh` finished (the old
+   service keeps beating while it runs, so that doesn't count), and the
+   Upload Monitor answers. If not, roll back.
 5. **Key check, per project, once the Pi is online:** each project's
    uploads wait until its key gets a GRIP token.
    - A key that works: that project's uploads go on.
@@ -676,6 +677,26 @@ signer is accepted.
    health check either, the result is an ALERT.
 7. Afterwards only `current` and `previous` are kept in `releases/`, and the
    downloads are removed.
+
+**A power cut during an update.** Before step 3 the updater writes
+`pending.json` (the version, the release before it and the keys that
+worked), and removes it once the verdict is in. If it's still there at the
+next check (20 minutes after boot), the checks were cut short. On the new
+release, once the Pi is idle, the health and key checks run again, and it is
+rolled back if they fail. That check is done by the updater that's current
+then: the new release's own. So it protects installs made by a release with
+this code onward, and a release whose updater can't run at all isn't caught
+by it. Nothing else happens before that, OS updates included. Back on the old
+release after a rollback, the new version is recorded as failed. Never
+switched, the install is tried again. Before any `apt-get install`, the
+installer and the OS updates run `dpkg --configure -a`, so an apt run cut
+short earlier doesn't block the next one.
+
+**Manifest flags.** A Pi accepts a manifest flag it doesn't know while it's
+false, and refuses the release if it's true. `publish.py` publishes only
+manifests with exactly today's flags: Pis flashed with an older image take
+their first update with that image's updater, which refuses any other flag.
+A new flag waits for a new image.
 
 ## Settings and keys
 
@@ -714,5 +735,8 @@ the update. `tests/test_state.py` enforces this for every migration.
   the Pi keeps the ones it had, the update status says so as an alert, and
   it doesn't try again for that release.
 - Kernel or firmware updates only when needed. They are tested on the dev
-  Pi first and marked in the manifest. They are installed only while the Pi
-  is idle, followed by a reboot and the health check.
+  Pi first and marked in the manifest. The `kernel_or_firmware` flag only
+  means the timer downloads the release and `hyperwheel update now` applies
+  it. The updater doesn't reboot for it or check the Pi after a reboot yet,
+  and a kernel package isn't one of the OS packages held back until a
+  release is accepted. Decide how before the first such release.

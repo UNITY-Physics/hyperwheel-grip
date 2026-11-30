@@ -202,6 +202,8 @@ class Installer:
         if not wanted:
             self.say("Orthanc packages: already the release's versions.")
             return
+        # A power cut during an earlier apt run leaves dpkg "interrupted", and apt then refuses everything.
+        self.run(["dpkg", "--configure", "-a"], env={"DEBIAN_FRONTEND": "noninteractive"})
         with tempfile.TemporaryDirectory(prefix="hyperwheel-apt.") as scratch:
             self.run(["apt-get", "install", "-y", "-q", "--no-install-recommends", *apt_with_no_sources(Path(scratch)),
                       *wanted], env={"DEBIAN_FRONTEND": "noninteractive"})

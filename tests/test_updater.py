@@ -41,6 +41,9 @@ class FakePi(up.Pi):
         self.health: dict[str, str | None] = {}
         self.started: dict[str, float] = {}
         self.current = lambda: None
+        self.last_beat: float | None = None  # None: the heartbeat isn't modelled (most tests)
+        self.silent: set[str] = set()  # releases whose service never starts its work
+        self.cut_during_health: set[str] = set()  # the power goes during these releases' health check, once
 
     def busy(self, quiet_s):
         return "receiving" if self.clock() < self.busy_until else None
@@ -58,7 +61,16 @@ class FakePi(up.Pi):
         return dict(self.keys.get(version, {})) if self.started.get(version, -1) >= since else {}
 
     def health_problem(self, since):
+        if self.current() in self.cut_during_health:
+            self.cut_during_health.discard(self.current())
+            raise PowerCut
+        if self.last_beat is not None and self.last_beat < since:
+            return "Hyperwheel didn't start its work"
         return self.health.get(self.current())
+
+
+class PowerCut(BaseException):
+    """The Pi loses power: the updater stops wherever it is."""
 
 
 class Pi4:
@@ -82,6 +94,8 @@ class Pi4:
         self.os_installed: list[list[str]] = []
         self.os_exit = 0
         self.reboots: list[float] = []
+        self.install_s = 0.0  # how long install.sh takes
+        self.cut_after_switch: set[str] = set()  # the power goes right after these installs switch, once
 
     def current(self):
         c = self.layout.current
@@ -105,6 +119,9 @@ class Pi4:
         version = script.parent.name.removeprefix("hyperwheel-") if script.parent.name != "release" \
             else script.parent.parent.name
         self.installs.append(version)
+        if self.pi.last_beat is not None:
+            self.pi.last_beat = self.clock()  # the old service's last round, while install.sh runs
+            self.clock.sleep(self.install_s)
         if version in self.stops_before_switch:
             return 1
         (self.layout.releases / version / "release").mkdir(parents=True, exist_ok=True)
@@ -112,6 +129,10 @@ class Pi4:
             self._link(self.layout.previous, os.readlink(self.layout.current))
             self._link(self.layout.current, f"releases/{version}")
         self.pi.started[version] = self.clock()
+        if self.pi.last_beat is not None and version not in self.pi.silent:
+            self.pi.last_beat = self.clock()
+        if version in self.cut_after_switch:
+            raise PowerCut
         return self.install_exit.get(version, 0)
 
     def fetch(self, url, dest, max_bytes):
@@ -631,3 +652,114 @@ def test_a_newer_release_comes_first_and_its_os_updates_wait_for_it(pi):
     pi.os_debs["0.1.2"] = list(OPENSSL)
     pi.publish("0.1.3")
     assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3" and pi.os_installed == []
+
+
+# ---- the checks after an install, and power cuts ----------------------------------------------------------------
+
+
+def test_the_health_check_counts_only_what_the_new_release_does(pi):
+    """The old service keeps beating while install.sh runs: that must not pass for the new one."""
+    pi.pi.last_beat = pi.clock()
+    pi.install_s = 120
+    pi.pi.silent.add("0.1.3")  # active, but never starts its work
+    pi.publish("0.1.3")
+    result = pi.updater().check()
+    assert result.startswith("rolled back to 0.1.2: 0.1.3 failed (Hyperwheel didn't start its work")
+    pi.publish("0.1.4")
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.4"  # a release that starts its work passes
+
+
+def test_a_power_cut_during_the_health_check_has_it_done_again_and_a_bad_release_rolled_back(pi):
+    pi.os_debs["0.1.3"] = list(OPENSSL)
+    pi.publish("0.1.3")
+    pi.pi.cut_during_health.add("0.1.3")
+    with pytest.raises(PowerCut):
+        pi.updater().check()
+    assert pi.current() == "0.1.3" and pi.paths.pending.exists()
+    pi.pi.health["0.1.3"] = "Hyperwheel's service didn't start"  # after the restart, it's clearly broken
+    result = pi.updater().check()
+    assert result.startswith("rolled back to 0.1.2: 0.1.3 failed (Hyperwheel's service didn't start")
+    assert pi.current() == "0.1.2" and not pi.paths.pending.exists()
+    assert pi.os_installed == [] and pi.reboots == []  # its OS updates never went in
+    assert pi.updater().check().startswith("staying on 0.1.2: 0.1.3 failed here before")
+
+
+def test_a_power_cut_during_the_checks_of_a_good_release_accepts_it_once_checked_again(pi):
+    pi.publish("0.1.3")
+    pi.pi.cut_during_health.add("0.1.3")
+    with pytest.raises(PowerCut):
+        pi.updater().check()
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3 (checked again after a restart)"
+    assert not pi.paths.pending.exists() and pi.current() == "0.1.3"
+    assert pi.updater().check().startswith("up to date: 0.1.3")
+
+
+def test_a_power_cut_during_the_install_after_the_switch_has_the_checks_done(pi):
+    pi.publish("0.1.3")
+    pi.cut_after_switch.add("0.1.3")
+    with pytest.raises(PowerCut):
+        pi.updater().check()
+    pi.cut_after_switch.clear()
+    pi.pi.health["0.1.3"] = "Orthanc didn't answer"
+    assert pi.updater().check().startswith("rolled back to 0.1.2: 0.1.3 failed (Orthanc didn't answer")
+
+
+def test_a_power_cut_once_the_rollback_is_back_on_the_old_release_still_marks_it_failed(pi):
+    pi.publish("0.1.3")
+    pi.pi.health["0.1.3"] = "Hyperwheel's service didn't start"
+    pi.cut_after_switch.add("0.1.2")  # the rollback's install of 0.1.2
+    with pytest.raises(PowerCut):
+        pi.updater().check()
+    pi.cut_after_switch.clear()
+    assert pi.current() == "0.1.2"
+    assert pi.updater().check().startswith("staying on 0.1.2: 0.1.3 failed here before")
+    assert not pi.paths.pending.exists()
+
+
+def test_a_power_cut_before_the_switch_just_tries_again(pi):
+    pi.publish("0.1.3")
+    real = pi.run
+
+    def cut_before_switch(cmd):
+        pi.installs.append("cut")
+        raise PowerCut
+    pi.run = cut_before_switch
+    with pytest.raises(PowerCut):
+        pi.updater().check()
+    pi.run = real
+    assert pi.current() == "0.1.2" and pi.paths.pending.exists()
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3"
+    assert not pi.paths.pending.exists()
+
+
+def test_a_half_copied_release_folder_does_not_stop_old_releases_being_removed(pi):
+    for v in ("0.1.9", "0.1.10"):
+        pi.have(v)
+    (pi.layout.releases / ".0.1.12.partial").mkdir()
+    pi.publish("0.1.12")
+    assert pi.updater().check() == "updated: 0.1.10 -> 0.1.12"
+    assert sorted(p.name for p in pi.layout.releases.iterdir()) == [".0.1.12.partial", "0.1.10", "0.1.12"]
+
+
+def test_os_updates_finish_an_interrupted_dpkg_first(monkeypatch):
+    ran = []
+
+    class Done:
+        returncode, stdout, stderr = 0, "", ""
+    monkeypatch.setattr(up.subprocess, "run", lambda cmd, **kw: ran.append(cmd[:3]) or Done())
+    assert up.install_os_packages(["debs/openssl.deb"]) == 0
+    assert ran[0] == ["dpkg", "--configure", "-a"] and ran[1][:2] == ["apt-get", "install"]
+
+
+def test_after_a_power_cut_the_checks_wait_until_the_pi_is_idle(pi):
+    """A service catching up after a restart isn't a failing release, and a rollback mustn't cut into an exam."""
+    pi.publish("0.1.3")
+    pi.pi.cut_during_health.add("0.1.3")
+    with pytest.raises(PowerCut):
+        pi.updater().check()
+    pi.pi.busy_until = pi.clock() + 10 * 3600  # an exam is arriving, for longer than the updater waits
+    result = pi.updater().check()
+    assert result.startswith("0.1.3's checks were cut short by a restart") and pi.paths.pending.exists()
+    assert pi.installs == ["0.1.3"] and pi.current() == "0.1.3"
+    pi.pi.busy_until = 0
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3 (checked again after a restart)"

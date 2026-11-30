@@ -106,6 +106,8 @@ class Paths:
     @property
     def os_failed(self) -> Path: return self.state / "os-failed.json"
     @property
+    def pending(self) -> Path: return self.state / "pending.json"  # an install whose verdict isn't in yet
+    @property
     def request(self) -> Path: return self.state / "now-requested"
     @property
     def service_unit(self) -> Path: return self.layout.units / "hyperwheel.service"
@@ -188,10 +190,13 @@ def install_os_packages(debs: Sequence[str]) -> int:
     """Install them offline, from the release's files only, as the installer installs Orthanc."""
     import tempfile
     from .installer import apt_with_no_sources
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    # A power cut during an earlier apt run leaves dpkg "interrupted", and apt then refuses everything.
+    subprocess.run(["dpkg", "--configure", "-a"], capture_output=True, env=env)
     with tempfile.TemporaryDirectory(prefix="hyperwheel-apt.") as scratch:
         proc = subprocess.run(["apt-get", "install", "-y", "-q", "--no-install-recommends",
                                *apt_with_no_sources(Path(scratch)), *debs], capture_output=True, text=True,
-                              env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+                              env=env)
     for line in (proc.stdout + proc.stderr).splitlines():
         if line.strip():
             log.info("  %s", line.strip())
@@ -255,6 +260,16 @@ class Updater:
         return line
 
     def _check(self, now: bool) -> str:
+        if (pending := self._pending()) is not None:
+            cut_short = self.current_version() == pending["version"]
+            # Checked as an install is: once the Pi is idle (a service catching up after a restart isn't failing).
+            if cut_short and not self.wait_until_idle(QUIET_NOW_S if now else QUIET_S):
+                return f"{pending['version']}'s checks were cut short by a restart. They're done again once the Pi " \
+                       "is idle (will try again at the next check)"
+            with open(self.paths.installing, "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if (result := self._resume(pending)) is not None:
+                    return result
         current = self.current_version()
         if self.paths.hold.exists():
             return f"on hold at {current}: {self.hold_reason()}"
@@ -406,13 +421,27 @@ class Updater:
         previous = self.previous_version()
         log.info("Installing %s (now %s).", version, before)
         switched_at = self.clock()
+        # Kept until the verdict is in, so a power cut during the checks has them done again at the next check.
+        self._set_pending(version=version, before=before, previous=previous, worked=sorted(worked),
+                          switched_at=switched_at)
         code = self.run(["sh", str(folder / "install.sh"), "--signers", str(self.paths.signers),
                          "--service-user", user])
         if self.current_version() != version:
             self._failed(version, f"the install stopped (exit {code})")
+            self._clear_pending()
             return f"staying on {before}: installing {version} stopped before the switch (exit {code})"
         problem = None if code == 0 else f"its install ended with an error (exit {code})"
-        problem = problem or self._healthy(switched_at)
+        # The old service keeps working while install.sh runs: only what happens after it counts.
+        problem, lost = self._verdict(problem, self.clock(), switched_at, worked)
+        if problem is None:
+            return self._accept(before, version)
+        return self.roll_back(version, before, previous, user, problem, lost)
+
+    def _verdict(self, problem: str | None, installed_at: float, switched_at: float,
+                 worked: set[str]) -> tuple[str | None, list[str]]:
+        """Health since ``installed_at``, then every key that worked before, from checks since ``switched_at``
+        (the new service checks them as it starts, inside install.sh)."""
+        problem = problem or self._healthy(installed_at)
         lost: list[str] = []
         if problem is None and worked:
             results = self._wait_keys(switched_at, worked)
@@ -421,24 +450,68 @@ class Updater:
             lost = sorted(p for p in worked if results.get(p) not in (None, "working", "unknown"))
             if lost:
                 problem = f"the key for {', '.join(lost)} worked before and doesn't now"
+        return problem, lost
+
+    def _accept(self, before: str | None, version: str, note: str = "") -> str:
+        self._clear_pending()
+        self._prune_releases()
+        self._prune_downloads(keep=None)
+        return f"updated: {before} -> {version}{note}"
+
+    def _resume(self, pending: dict) -> str | None:
+        """Finish an install whose checks were cut short (the Pi restarted). None: nothing left to do here."""
+        version, before = pending.get("version"), pending.get("before")
+        current = self.current_version()
+        if current != version:
+            if pending.get("rolling_back") and current == before:
+                self._failed(version, pending.get("problem") or "its checks were cut short")
+            self._clear_pending()  # never switched, or the rollback had finished
+            return None
+        log.warning("The checks of %s were cut short (the Pi restarted). Doing them again.", version)
+        user = self.service_user()
+        if pending.get("rolling_back"):
+            return self.roll_back(version, before, pending.get("previous"), user,
+                                  pending.get("problem") or "its checks were cut short", [])
+        problem, lost = self._verdict(None, self.clock(), float(pending.get("switched_at") or 0),
+                                      set(pending.get("worked") or ()))
         if problem is None:
-            self._prune_releases()
-            self._prune_downloads(keep=None)
-            return f"updated: {before} -> {version}"
-        return self.roll_back(version, before, previous, user, problem, lost)
+            return self._accept(before, version, " (checked again after a restart)")
+        return self.roll_back(version, before, pending.get("previous"), user, problem, lost)
+
+    def _pending(self) -> dict | None:
+        try:
+            pending = json.loads(self.paths.pending.read_text())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            log.error("The record of an unfinished install can't be read (%s). It's ignored.", e)
+            return None
+        return pending if isinstance(pending, dict) and isinstance(pending.get("version"), str) else None
+
+    def _set_pending(self, **fields) -> None:
+        _write(self.paths.pending, json.dumps(fields, indent=2, sort_keys=True) + "\n")
+
+    def _clear_pending(self) -> None:
+        self.paths.pending.unlink(missing_ok=True)
 
     def roll_back(self, version: str, before: str | None, previous: str | None, user: str, problem: str,
                   lost: list[str]) -> str:
         log.warning("Rolling back %s: %s.", version, problem)
+        pending = self._pending()
+        if pending is not None:
+            self._set_pending(**{**pending, "rolling_back": True, "problem": problem})
         if not before:
             self._failed(version, problem)
+            self._clear_pending()
             return f"{version} failed ({problem}) and there is no earlier release to go back to"
         old = self.paths.layout.releases / before / "release"
         back_at = self.clock()
         code = self.run(["sh", str(old / "install.sh"), "--signers", str(self.paths.signers),
                          "--service-user", user])
+        back_done = self.clock()
         if self.current_version() != before:
             self._failed(version, problem)
+            self._clear_pending()
             return f"ALERT: {version} failed ({problem}) and going back to {before} failed too (exit {code})"
         if lost:
             again = self._wait_keys(back_at, set(lost))
@@ -446,14 +519,11 @@ class Updater:
                 # The key fails with the old release too: it was revoked or expired, which isn't
                 # the new release's fault. Go forward again; the project stays flagged as usual.
                 keys = ", ".join(lost)
-                forward_at = self.clock()
                 self.run(["sh", str(self.paths.downloads / f"hyperwheel-{version}" / "install.sh"), "--signers",
                           str(self.paths.signers), "--service-user", user])
-                if self.current_version() == version and self._healthy(forward_at) is None:
-                    self._prune_releases()
-                    self._prune_downloads(keep=None)
-                    return (f"updated: {before} -> {version}. The key for {keys} doesn't work with either "
-                            "release, so it was revoked or has expired: it needs replacing")
+                if self.current_version() == version and self._healthy(self.clock()) is None:
+                    return self._accept(before, version, f". The key for {keys} doesn't work with either "
+                                        "release, so it was revoked or has expired: it needs replacing")
                 problem = f"{problem}, and it also failed to start again after the key check"
                 if self.current_version() != before:
                     return self.roll_back(version, before, previous, user, problem, [])
@@ -463,9 +533,10 @@ class Updater:
             _atomic_link(self.paths.layout.previous, f"releases/{previous}")
         else:
             self.paths.layout.previous.unlink(missing_ok=True)
+        self._clear_pending()
         self._prune_releases()
         self._prune_downloads(keep=None)
-        if (still := self._healthy(back_at)) is not None:
+        if (still := self._healthy(back_done)) is not None:
             return f"ALERT: {version} failed ({problem}). {before} is back on but isn't healthy either ({still})"
         return f"rolled back to {before}: {version} failed ({problem}) and won't be tried again"
 
@@ -539,8 +610,10 @@ class Updater:
     def _prune_releases(self) -> None:
         keep = {Path(os.readlink(p)).name for p in (self.paths.layout.current, self.paths.layout.previous)
                 if p.is_symlink()}
-        for folder in sorted(self.paths.layout.releases.iterdir(), key=lambda f: version_key(f.name)):
-            if folder.is_dir() and folder.name not in keep and not folder.name.startswith("."):
+        # A ".<version>.partial" left by a cut-short copy isn't a release: skipped, not sorted.
+        releases = [f for f in self.paths.layout.releases.iterdir() if not f.name.startswith(".")]
+        for folder in sorted(releases, key=lambda f: version_key(f.name)):
+            if folder.is_dir() and folder.name not in keep:
                 shutil.rmtree(folder)
                 log.info("Removed old release %s.", folder.name)
 
@@ -646,10 +719,19 @@ def set_channel(site_toml: Path, channel: str) -> str:
 
 
 def _write(path: Path, text: str) -> None:
+    """Replace the file in one step, on disk before this returns, so a power cut leaves the old or the new one."""
     tmp = path.with_name(f".{path.name}.new")
-    tmp.write_text(text)
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     tmp.chmod(0o644)
     os.replace(tmp, path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 # ---- the live Pi ---------------------------------------------------------------------------
