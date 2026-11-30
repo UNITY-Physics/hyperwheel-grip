@@ -288,7 +288,7 @@ def load_site(path: Path) -> SiteConfig:
     region = check_region(grip_data["region"], f"{where} [grip].region") if "region" in grip_data else None
     updates = _section(UpdateSettings, data.get("updates", {}), f"{where} [updates]")
     if updates.channel not in ("dev", "pilot", "stable"):
-        raise ConfigError(f"{where} [updates].channel must be dev, pilot or stable")
+        raise ConfigError(f"{where} [updates].channel must be dev or stable")
 
     phantom = data.get("phantom_patient_id")
     if phantom is not None and (not isinstance(phantom, str) or not phantom.strip()):

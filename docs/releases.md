@@ -599,7 +599,8 @@ signer is accepted.
   the dev Pi on `dev`, every site on `stable`. Every release goes to `dev`
   first, passes a phantom exam on the dev Pi, then goes to `stable`. The
   `pilot` channel is retired: `publish.py` writes no new channel file for it,
-  and a Pi still on it stays on the release it last named (0.1.21). To move a
+  and setup and `hyperwheel update channel` refuse it. A Pi already set to it
+  still works and stays on the release it last named (0.1.21). To move a
   Pi to another channel: `hyperwheel update channel stable` (admin; it
   asks for the admin password). Only that line of `site.toml` changes, and the
   file is checked before it replaces the old one. The Pi takes the new

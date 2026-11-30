@@ -485,8 +485,21 @@ def test_update_channel_adds_the_setting_when_the_site_file_has_none(tmp_path):
     set_channel(site, "dev")
     assert load_site(site).updates.channel == "dev"
     site.write_text(text.replace('channel = "pilot"\n', ""))  # the section, without the line
-    set_channel(site, "pilot")
+    set_channel(site, "stable")
+    assert load_site(site).updates.channel == "stable"
+
+
+def test_a_pi_on_the_retired_pilot_channel_still_works_but_cant_be_moved_to_it(tmp_path, capsys):
+    from hyperwheel.config import load_site
+    from hyperwheel.updater import Paths, UpdateError, main, set_channel
+    site = _site_toml(tmp_path)  # set up while pilot was in use
     assert load_site(site).updates.channel == "pilot"
+    set_channel(site, "dev")
+    with pytest.raises(UpdateError, match="pilot channel is retired"):
+        set_channel(site, "pilot")
+    with pytest.raises(SystemExit):
+        main(["channel", "pilot"], Paths(Layout(tmp_path)))
+    assert load_site(site).updates.channel == "dev"
 
 
 def test_update_channel_refuses_other_names_and_a_pi_not_set_up(tmp_path, capsys):

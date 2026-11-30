@@ -68,6 +68,7 @@ from .installer import (DATA_MANAGER, SETUP_DONE, SETUP_PROGRESS, InstallError, 
                         write_sudo_rule)
 from .datasetscmd import Console
 from .rawpull import LoginRefused, ScannerError
+from .release import RETIRED_CHANNELS
 
 ADMIN = "admin"
 SCANNER_HOST = "10.42.0.1"
@@ -177,6 +178,8 @@ def parse_site_file(text: str, *, zoneinfo: Path) -> SiteFile:
     country = data.get("wifi_country")
     if not isinstance(country, str) or country not in known_countries(zoneinfo):
         raise SetupError(f"wifi_country {country!r} isn't a two-letter country code, such as \"GB\" or \"KE\"")
+    if data.get("update_channel") in RETIRED_CHANNELS:
+        raise SetupError(f"the {data['update_channel']} channel is retired. Use update_channel = \"stable\"")
     if "hotspot_routing" in data and not isinstance(data["hotspot_routing"], bool):
         raise SetupError("hotspot_routing must be true or false, or left out")
     projects = data.get("projects", {})

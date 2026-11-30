@@ -61,7 +61,7 @@ timeout_s = 30
     ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\nphantom_patient_id = " "',
      "phantom"),
     ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\n[updates]\nchannel = "beta"',
-     "channel must be dev, pilot or stable"),
+     "channel must be dev or stable"),
     ('schema_version = 1\nsite="a"\nstaging_dir="/s"\nstate_db="/d"\nkeys_dir="/k"\n[updates]\n'
      'url = "http://releases.example"', r"\[updates\].url: must be https"),
 ])
