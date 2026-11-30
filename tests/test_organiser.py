@@ -357,6 +357,28 @@ def test_a_routed_study_orthanc_never_calls_stable_is_handled_as_stable_after_an
     assert len(env.store.files(study.id, kind="dicom")) == 3
 
 
+def test_a_rescue_that_orthanc_breaks_off_is_tried_again(env):
+    """Orthanc doesn't answer halfway through: the study is left "stable", and the next try finishes it."""
+    from hyperwheel.orthanc import OrthancError
+    from hyperwheel.organiser import STUCK_S
+    uid = scan(env, stable=False)
+    organiser(env).follow()
+    env.advance(STUCK_S + 1)
+    files = env.orthanc.instance_file
+
+    def busy(iid):
+        raise OrthancError("Orthanc did not answer (Timeout)")
+
+    env.orthanc.instance_file = busy
+    organiser(env).housekeeping()
+    assert env.store.study_by_uid(uid).state == "stable"
+    env.orthanc.instance_file = files
+    env.advance(STUCK_S + 1)
+    organiser(env).housekeeping()
+    study = env.store.study_by_uid(uid)
+    assert study.state == "ready" and len(env.store.files(study.id, kind="dicom")) == 3
+
+
 def test_an_unrouted_study_orthanc_never_calls_stable_is_left_alone(env):
     """Only routed studies are finished this way: nothing is deleted without Orthanc saying it's complete."""
     from hyperwheel.organiser import STUCK_S

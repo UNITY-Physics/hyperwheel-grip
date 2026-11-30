@@ -262,7 +262,7 @@ class Organiser:
                 # Nothing of this study is left on the Pi; keep no patient data either.
                 self.store.move_study(study.id, "archived", patient_id=None, patient_name=None, patient_sex=None,
                                       patient_birth_date=None)
-        for study in self.store.studies(states=("receiving",)):
+        for study in self.store.studies(states=("receiving", "stable")):  # stable: an earlier try broke off
             routed = study.project or self.routing.project_for_login(login_from_operators_name(study.operators_name))
             if routed and self.clock() - study.updated_at > STUCK_S:
                 # Orthanc's stable timer is lost if it restarts, and a stable study is skipped if an image of it
