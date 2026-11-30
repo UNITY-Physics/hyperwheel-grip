@@ -536,7 +536,8 @@ def test_the_release_is_on_disk_before_current_points_at_it_and_the_switch_right
         events.append(path.name)
         real_link(path, target)
     monkeypatch.setattr(inst, "_atomic_link", link)
-    installer(make_release(tmp_path, key), signers, pi).install()
-    assert "current" in events
-    i = events.index("current")
-    assert events[i - 1] == "sync" and events[i + 1] == "sync"
+    installer(make_release(tmp_path, key, "0.1.0"), signers, pi).install()
+    assert events[-3:] == ["sync", "current", "sync"]  # a first install: there's no previous yet
+    events.clear()
+    installer(make_release(tmp_path, key, "0.2.0"), signers, pi).install()  # an update, the case that matters
+    assert events[-4:] == ["sync", "previous", "current", "sync"]
