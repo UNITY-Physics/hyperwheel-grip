@@ -45,6 +45,8 @@ GITHUB = "UNITY-Physics/hyperwheel-grip"
 SIGNERS = REPO / "release" / "allowed_signers"
 
 
+RETIRED = ("pilot",)  # still read by Pis, never published to again
+
 def fail(message: str) -> int:
     print(f"Not published: {message}", file=sys.stderr)
     return 1
@@ -118,6 +120,8 @@ def cmd_channel(args) -> int:
         channel, signer = verify_channel(args.folder, args.signers)
     except ReleaseError as e:
         return fail(str(e))
+    if channel.channel in RETIRED:
+        return fail(f"the {channel.channel} channel is retired. Releases go to dev, then stable")
     if not args.dry_run:
         try:
             assets = json.loads(gh(["release", "view", f"v{channel.version}", "--json", "assets"], False))["assets"]
@@ -232,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--dry-run", action="store_true")
     f = sub.add_parser("channel-file")
     f.add_argument("tar", type=Path)
-    f.add_argument("--channel", choices=CHANNELS, required=True)
+    f.add_argument("--channel", choices=[c for c in CHANNELS if c not in RETIRED], required=True)
     f.add_argument("--out", type=Path, default=REPO / "dist" / "channels")
     c = sub.add_parser("channel")
     c.add_argument("folder", type=Path)

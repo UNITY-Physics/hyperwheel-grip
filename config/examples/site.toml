@@ -45,7 +45,7 @@ bind = "192.168.99.1"        # the hotspot address
 port = 5000
 
 [updates]
-channel = "stable"           # dev on the dev Pi, pilot at the pilot site, stable everywhere else
+channel = "stable"           # dev on the dev Pi, stable at every site
 
 [disk]
 warn_free_gb = 10

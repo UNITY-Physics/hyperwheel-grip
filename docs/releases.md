@@ -573,7 +573,7 @@ signer is accepted.
 
 ## Which release a Pi takes, and holding a Pi
 
-- The release signer publishes a signed **channel file** (one per channel: `dev`, `pilot`,
+- The release signer publishes a signed **channel file** (one per channel: `dev` and
   `stable`) naming the version for that channel, its tar's name, size and
   SHA-256, and its manifest's hash. Promoting a release means signing a new
   channel file. A Pi only ever moves to the version its channel file names.
@@ -596,9 +596,11 @@ signer is accepted.
   is published with the same tar size and checksum. Every step takes
   `--dry-run`, except `channel-file`, which only writes a local file.
 - Each Pi's channel is a site setting (`[updates] channel` in `site.toml`):
-  the dev Pi on `dev`, the pilot site on `pilot`, every other Pi on
-  `stable`. To move a Pi to another channel (for example the pilot site to
-  `stable` after the pilot): `hyperwheel update channel stable` (admin; it
+  the dev Pi on `dev`, every site on `stable`. Every release goes to `dev`
+  first, passes a phantom exam on the dev Pi, then goes to `stable`. The
+  `pilot` channel is retired: `publish.py` writes no new channel file for it,
+  and a Pi still on it stays on the release it last named (0.1.21). To move a
+  Pi to another channel: `hyperwheel update channel stable` (admin; it
   asks for the admin password). Only that line of `site.toml` changes, and the
   file is checked before it replaces the old one. The Pi takes the new
   channel's release at its next check, or straight away with
@@ -634,7 +636,7 @@ signer is accepted.
   within 3 minutes) and won't be tried again`.
 - **Never applied by the updater:** releases that change Orthanc's database
   (`orthanc_db_change`). They back up Orthanc's data first, and go to the dev
-  Pi, then a pilot site, by hand.
+  Pi, then to each site, by hand.
 - **Only forwards:** the updater takes only a version newer than the current
   one, and never one that already failed on this Pi.
 

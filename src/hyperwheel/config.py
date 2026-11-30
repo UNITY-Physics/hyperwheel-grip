@@ -112,7 +112,7 @@ class DashboardSettings:
 
 @dataclass(frozen=True)
 class UpdateSettings:
-    # Which releases this Pi takes: dev (the dev Pi), pilot (the pilot site) or stable.
+    # Which releases this Pi takes: dev (the dev Pi) or stable (every site). pilot is retired, still read.
     channel: str = "stable"
     # Where releases and channel files are published (GitHub Releases downloads).
     url: str = "https://github.com/UNITY-Physics/hyperwheel-grip/releases/download"

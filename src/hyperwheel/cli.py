@@ -38,7 +38,7 @@ ADMIN = (
     ("update now", "Look for an update now, and install it once the Pi is idle"),
     ("update hold", "Keep this Pi on its version until the hold is released"),
     ("update release-hold", "Let this Pi take updates again"),
-    ("update channel <dev|pilot|stable>", "Take releases from another channel"),
+    ("update channel <dev|stable>", "Take releases from another channel"),
     ("grip address", "Show or change GRIP's address, which sets the region data goes to"),
 )
 
