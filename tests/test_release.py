@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from hyperwheel.release import (FLAGS, MANIFEST, NAMESPACE, SIGNATURE, Manifest, ReleaseError, ReleaseFile,
-                                parse_manifest, sha256_file, verify_release)
+                                parse_manifest, sha256_file, verify_release, verify_signature)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -171,3 +171,20 @@ def test_a_flag_this_version_does_not_know_is_ignored_while_off_and_refused_when
     folder = make_release(tmp_path / "on", signer, flags={**{f: False for f in FLAGS}, "needs_reboot": True})
     with pytest.raises(ReleaseError, match="needs_reboot, which this version doesn't know"):
         verify_release(folder, signers)
+
+
+BACKUP_TEST_SIGNATURE = """-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgmzDgZjJriP+rWB1DNJ35OVbvqw
+FMlPjqFT0CN6VbauQAAAASaHlwZXJ3aGVlbC1yZWxlYXNlAAAAAAAAAAZzaGE1MTIAAABT
+AAAAC3NzaC1lZDI1NTE5AAAAQAeGUabOovOkljTekdZyw5xEE2SiqoG8fS0KmyVFrZB+ho
+CNTWsHf2ojDtEOItHWkkkRM454XvKkgVKmU/S/CAs=
+-----END SSH SIGNATURE-----
+"""
+
+
+def test_the_backup_signer_in_the_committed_file_is_the_key_that_was_made(tmp_path):
+    """A test signature made with the backup key when it was created: proves the committed line is that key."""
+    (tmp_path / "test.txt").write_text("hyperwheel-backup-test\n")
+    (tmp_path / "test.txt.sig").write_text(BACKUP_TEST_SIGNATURE)
+    signer = verify_signature(tmp_path / "test.txt", tmp_path / "test.txt.sig", REPO / "release" / "allowed_signers")
+    assert signer == "release-signer-2"
