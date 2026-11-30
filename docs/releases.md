@@ -550,10 +550,11 @@ release doesn't carry one, and an update never replaces it, so a release can't
 change who may sign the next one. `release/allowed_signers` in the repo is the
 copy the image and the build and publish tools use. Changing the signer means
 changing that copy and the file on every Pi, by hand or with a new image.
-There is **one release signer**, so a new release can only be published by
-them. The allowed-signers file takes one line per signer, so another can be
-added later with no change to the format: a release signed by any listed
-signer is accepted.
+There are **two release-signing keys**: `release-signer-1`, used for every
+release, and `release-signer-2`, a backup kept offline in the release
+signer's password manager, for when the first can't be used. A release signed
+by either is accepted. Pis get the backup key only with an image that lists
+it, since an update never changes a Pi's list.
 
 ## On the Pi
 
