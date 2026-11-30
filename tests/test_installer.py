@@ -522,3 +522,21 @@ def test_with_no_grip_address_to_keep_the_install_stops_before_anything_changes(
     assert len(fake.commands) == ran and not (root / "opt/hyperwheel/releases/0.1.17").exists()
     assert os.readlink(root / "opt/hyperwheel/current") == "releases/0.1.15"
     assert site.read_text() == 'schema_version = 1\nsite = "site-a"\n'
+
+
+def test_the_release_is_on_disk_before_current_points_at_it_and_the_switch_right_after(tmp_path, key, signers, pi,
+                                                                                         monkeypatch):
+    """A power cut just after the switch must not leave current pointing at files still only in memory."""
+    from hyperwheel import installer as inst
+    events = []
+    real_link = inst._atomic_link
+    monkeypatch.setattr(inst.os, "sync", lambda: events.append("sync"))
+
+    def link(path, target):
+        events.append(path.name)
+        real_link(path, target)
+    monkeypatch.setattr(inst, "_atomic_link", link)
+    installer(make_release(tmp_path, key), signers, pi).install()
+    assert "current" in events
+    i = events.index("current")
+    assert events[i - 1] == "sync" and events[i + 1] == "sync"

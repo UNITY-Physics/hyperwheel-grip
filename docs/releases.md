@@ -651,7 +651,9 @@ it, since an update never changes a Pi's list.
 3. Wait until the Pi is idle. Run the new release's own `install.sh`, the
    same steps as an install by hand: Orthanc's `.deb` files only if Orthanc's
    version changes, the release into `releases/<new>` with its venv built
-   offline, switch `current`, restart. If it stops before the switch,
+   offline, switch `current`, restart. Everything is flushed to disk just
+   before the switch and again just after it, so a power cut never leaves
+   `current` pointing at files still only in memory. If it stops before the switch,
    nothing has changed: the Pi stays on its release and that version isn't
    tried again.
 4. **Health check** (up to 3 minutes): Orthanc runs and answers, Hyperwheel

@@ -468,8 +468,14 @@ class Installer:
             if Path(old).name == target.name:
                 self.say(f"Current release: already {target.name}.")
                 return
+        # The release and its venv were just written and may still be only in memory. A power cut after the
+        # switch would then leave current pointing at empty files, the updater among them: so all of it goes
+        # to disk first, and the switch itself right after.
+        os.sync()
+        if current.is_symlink():
             _atomic_link(self.layout.previous, old)
         _atomic_link(current, f"releases/{target.name}")
+        os.sync()
         self.say(f"Current release: now {target.name}.")
 
     def restart(self, configured: bool) -> None:
