@@ -682,8 +682,11 @@ signer is accepted.
 `pending.json` (the version, the release before it and the keys that
 worked), and removes it once the verdict is in. If it's still there at the
 next check (20 minutes after boot), the checks were cut short. On the new
-release, the health and key checks run again, and it is rolled back if they
-fail. Nothing else happens before that, OS updates included. Back on the old
+release, once the Pi is idle, the health and key checks run again, and it is
+rolled back if they fail. That check is done by the updater that's current
+then: the new release's own. So it protects installs made by a release with
+this code onward, and a release whose updater can't run at all isn't caught
+by it. Nothing else happens before that, OS updates included. Back on the old
 release after a rollback, the new version is recorded as failed. Never
 switched, the install is tried again. Before any `apt-get install`, the
 installer and the OS updates run `dpkg --configure -a`, so an apt run cut

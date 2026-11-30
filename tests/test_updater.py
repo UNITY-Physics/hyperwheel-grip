@@ -749,3 +749,17 @@ def test_os_updates_finish_an_interrupted_dpkg_first(monkeypatch):
     monkeypatch.setattr(up.subprocess, "run", lambda cmd, **kw: ran.append(cmd[:3]) or Done())
     assert up.install_os_packages(["debs/openssl.deb"]) == 0
     assert ran[0] == ["dpkg", "--configure", "-a"] and ran[1][:2] == ["apt-get", "install"]
+
+
+def test_after_a_power_cut_the_checks_wait_until_the_pi_is_idle(pi):
+    """A service catching up after a restart isn't a failing release, and a rollback mustn't cut into an exam."""
+    pi.publish("0.1.3")
+    pi.pi.cut_during_health.add("0.1.3")
+    with pytest.raises(PowerCut):
+        pi.updater().check()
+    pi.pi.busy_until = pi.clock() + 10 * 3600  # an exam is arriving, for longer than the updater waits
+    result = pi.updater().check()
+    assert result.startswith("0.1.3's checks were cut short by a restart") and pi.paths.pending.exists()
+    assert pi.installs == ["0.1.3"] and pi.current() == "0.1.3"
+    pi.pi.busy_until = 0
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3 (checked again after a restart)"

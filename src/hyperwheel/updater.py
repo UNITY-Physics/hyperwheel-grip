@@ -261,6 +261,11 @@ class Updater:
 
     def _check(self, now: bool) -> str:
         if (pending := self._pending()) is not None:
+            cut_short = self.current_version() == pending["version"]
+            # Checked as an install is: once the Pi is idle (a service catching up after a restart isn't failing).
+            if cut_short and not self.wait_until_idle(QUIET_NOW_S if now else QUIET_S):
+                return f"{pending['version']}'s checks were cut short by a restart. They're done again once the Pi " \
+                       "is idle (will try again at the next check)"
             with open(self.paths.installing, "w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 if (result := self._resume(pending)) is not None:
