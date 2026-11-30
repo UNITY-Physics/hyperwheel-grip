@@ -802,7 +802,7 @@ def main(argv: list[str], paths: Paths | None = None) -> int:
     sub.add_parser("release-hold", help="let this Pi take updates again")
     sub.add_parser("status", help="show the last update check")
     c = sub.add_parser("channel", help="take releases from another channel")
-    c.add_argument("name", choices=[ch for ch in CHANNELS if ch not in RETIRED_CHANNELS])
+    c.add_argument("name", choices=CHANNELS)  # a retired one gets set_channel's own message
     args = ap.parse_args(argv)
     paths = paths or Paths()
 

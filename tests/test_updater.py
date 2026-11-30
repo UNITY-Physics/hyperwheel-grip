@@ -497,8 +497,8 @@ def test_a_pi_on_the_retired_pilot_channel_still_works_but_cant_be_moved_to_it(t
     set_channel(site, "dev")
     with pytest.raises(UpdateError, match="pilot channel is retired"):
         set_channel(site, "pilot")
-    with pytest.raises(SystemExit):
-        main(["channel", "pilot"], Paths(Layout(tmp_path)))
+    assert main(["channel", "pilot"], Paths(Layout(tmp_path))) == 1
+    assert "the pilot channel is retired. Use dev or stable" in capsys.readouterr().err
     assert load_site(site).updates.channel == "dev"
 
 
