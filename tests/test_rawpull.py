@@ -376,3 +376,27 @@ def test_a_held_file_that_cant_be_moved_doesnt_stop_the_others_or_the_pass(env, 
     p.pull_once()  # no exception: the pass carries on
     assert env.store.file(rows[0].id).state == "unassigned" and env.store.file(rows[1].id).state == "pulled"
     assert env.store.rrdf_file(FOLDER, "fse_fast_t2_rrdf_20261027_134000.h5").state == "pulled"
+
+
+@pytest.mark.parametrize("saved", [None, "{}", '{"password": ""}'])
+def test_no_rrdf_password_on_the_pi_is_a_refused_login_with_its_alert(env, scanner, tmp_path, monkeypatch, saved):
+    """The password can be skipped at setup. Then systemd hands over {} (SetCredential), or there's no file."""
+    from hyperwheel import service
+    from hyperwheel.hostkeys import HostKeyBook
+
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    monkeypatch.setattr(service, "ETC", tmp_path / "etc")
+    (tmp_path / "etc").mkdir()
+    if saved is not None:
+        path = tmp_path / "etc" / "scanner.json"
+        path.write_text(saved)
+        path.chmod(0o600)
+    phantom_study(env)
+    raw(scanner, FOLDER, PHANTOM_RAW[0])
+    svc = service.Service(env.site, env.routing, orthanc=lambda: env.orthanc, keys=env.keys, clock=env.clock)
+    book = HostKeyBook(env.store, tmp_path / "known_hosts", clock=env.clock)
+    p = RawPuller(env.store, env.site, lambda: svc._scanner(book), clock=env.clock, free_bytes=lambda p: 10 ** 12)
+    p.pull_once()  # returns: the rest of the local round goes on
+    flags = [f for f in env.store.open_flags() if f.code == "RAW_LOGIN_REFUSED"]
+    assert len(flags) == 1 and "hyperwheel scanner password" in flags[0].detail
+    assert scanner.reads == []

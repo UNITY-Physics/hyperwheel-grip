@@ -163,6 +163,7 @@ def test_first_install_on_a_fresh_pi(tmp_path, key, signers, pi):
     assert os.readlink(root / "etc/hyperwheel/orthanc.d/hyperwheel.json") == "/opt/hyperwheel/current/orthanc.json"
     unit = (root / "etc/systemd/system/hyperwheel.service").read_text()
     assert "User=hyperwheel" in unit and "LoadCredential=keys:/etc/hyperwheel/keys" in unit
+    assert "LoadCredential=scanner:/etc/hyperwheel/scanner.json\nSetCredential=scanner:{}\n" in unit  # may be missing
     assert "/etc/hyperwheel/orthanc.d" in (root / "etc/systemd/system/orthanc.service.d/hyperwheel.conf").read_text()
     assert ["systemctl", "restart", "orthanc"] in fake.commands
     assert not [c for c in fake.commands if "hyperwheel.service" in c]  # not set up: not started
