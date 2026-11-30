@@ -339,9 +339,11 @@ def check_url(url: object, where: str, *, test_mode: bool) -> str:
         raise ConfigError(f"{where}: expected a URL")
     parts = urlsplit(url)
     try:
-        parts.port  # a bad port would otherwise stop every upload round later
+        bad_port = parts.port == 0  # a bad port would otherwise stop every upload round later
     except ValueError:
-        raise ConfigError(f"{where}: the port isn't a port number (1 to 65535): {url!r}") from None
+        bad_port = True
+    if bad_port:
+        raise ConfigError(f"{where}: the port isn't a port number (1 to 65535): {url!r}")
     if not parts.hostname:
         raise ConfigError(f"{where}: not a URL: {url!r}")
     if parts.scheme == "https":
