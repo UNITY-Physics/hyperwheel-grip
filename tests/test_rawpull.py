@@ -400,3 +400,43 @@ def test_no_rrdf_password_on_the_pi_is_a_refused_login_with_its_alert(env, scann
     flags = [f for f in env.store.open_flags() if f.code == "RAW_LOGIN_REFUSED"]
     assert len(flags) == 1 and "hyperwheel scanner password" in flags[0].detail
     assert scanner.reads == []
+
+
+def test_a_file_put_in_place_just_before_a_restart_is_recorded_not_flagged_as_a_clash(env, scanner, monkeypatch):
+    """The power goes after the file is in place but before it's recorded: the next pass records it."""
+    phantom_study(env)
+    data = raw(scanner, FOLDER, PHANTOM_RAW[0])
+    record = env.store.move_file
+
+    def power_cut(file_id, state, **kw):
+        if state == "pulled":
+            raise KeyboardInterrupt  # stands in for the power going
+        return record(file_id, state, **kw)
+    p = puller(env, scanner)
+    p.pull_once()  # sizes are checked twice before pulling
+    monkeypatch.setattr(env.store, "move_file", power_cut)
+    with pytest.raises(KeyboardInterrupt):
+        p.pull_once()
+    monkeypatch.setattr(env.store, "move_file", record)
+    reads = len(scanner.reads)
+    p = puller(env, scanner)  # after the restart
+    p.pull_once()
+    p.pull_once()
+    f = next(f for f in env.store.files(kind="rrdf") if f.name == PHANTOM_RAW[0])
+    assert f.state == "pulled" and f.sha256 == hashlib.sha256(data).hexdigest()
+    assert len(scanner.reads) == reads  # not fetched again
+    assert not [fl for fl in env.store.open_flags() if fl.code == "RAW_NAME_CLASH"]
+
+
+def test_a_different_file_with_the_same_name_is_still_a_clash(env, scanner):
+    uid = phantom_study(env)
+    raw(scanner, FOLDER, PHANTOM_RAW[0])
+    study = env.store.study_by_uid(uid)
+    folder = env.site.staging_dir / study.project / uid / "RRDF"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / PHANTOM_RAW[0]).write_bytes(b"something else")
+    p = puller(env, scanner)
+    p.pull_once()
+    p.pull_once()
+    assert [fl for fl in env.store.open_flags() if fl.code == "RAW_NAME_CLASH"]
+    assert (folder / PHANTOM_RAW[0]).read_bytes() == b"something else"  # never overwritten

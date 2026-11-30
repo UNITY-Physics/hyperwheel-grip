@@ -263,6 +263,14 @@ class RawPuller:
         self.store.clear_flags("DISK_LOW")
 
         final = directory / row.name
+        if final.exists() and self._own_interrupted_pull(final, row, study):
+            # A power cut came between putting the file in place and recording it: record it now.
+            self.store.move_file(row.id, "pulled", study_id=study.id, path=str(final), sha256=_sha256(final))
+            self.store.clear_flags("RAW_NAME_CLASH", ref=f"{folder}/{row.name}")
+            report.pulled += 1
+            log.info("RRDF file %s: already fetched for study %s before a restart, now recorded", row.name,
+                     study.study_uid)
+            return True
         if final.exists():
             self.store.raise_flag("RAW_NAME_CLASH", f"RRDF file {row.name} from scanner folder {folder} has the same "
                                   "name as a file already on the Pi. It was not fetched.", level="alert",
@@ -295,6 +303,22 @@ class RawPuller:
         report.pulled += 1
         log.info("RRDF file %s: fetched for study %s", row.name, study.study_uid)
         return True
+
+
+    def _own_interrupted_pull(self, final: Path, row: File, study: Study) -> bool:
+        """The file is the scanner file's full size and no other file of the study is it: this pull's own,
+        put in place (only once complete and synced) just before a restart."""
+        if final.stat().st_size != row.size:
+            return False
+        return not any(f.path == str(final) and f.id != row.id for f in self.store.files(study.id, kind="rrdf"))
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while block := fh.read(_BLOCK):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _fsync_dir(directory: Path) -> None:
