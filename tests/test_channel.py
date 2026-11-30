@@ -150,3 +150,15 @@ def test_publish_release_dry_run_names_the_tar_manifest_and_signature(tmp_path, 
     assert r.returncode == 0, r.stderr
     line = next(l for l in r.stdout.splitlines() if l.startswith("would run: gh release create v0.1.0"))
     assert tar.name in line and "manifest.json " in line and "manifest.json.sig" in line
+
+
+def test_a_release_with_a_new_manifest_flag_is_not_published(tmp_path, key, signers):
+    """Pis flashed with an older image take their first update with its updater, which refuses any new flag."""
+    from hyperwheel.release import FLAGS
+    folder = make_release(tmp_path, key, flags={**{f: False for f in FLAGS}, "needs_reboot": False})
+    folder = folder.rename(tmp_path / "hyperwheel-0.1.0")
+    r = tool("tools/release/build_release.py", "pack", str(folder), "--signers", str(signers))
+    assert r.returncode == 0, r.stderr
+    r = tool("tools/release/publish.py", "--signers", str(signers), "release",
+             str(tmp_path / "hyperwheel-0.1.0-arm64.tar"), "--dry-run")
+    assert r.returncode != 0 and "until a new image is decided" in r.stderr and "release create" not in r.stdout

@@ -38,8 +38,8 @@ sys.path.insert(0, str(REPO / "src"))
 
 from hyperwheel import passwords  # noqa: E402
 from hyperwheel.release import (ADMIN_FILE, ADMIN_SIGNATURE, ADMIN_TAG, CHANNEL_FILE, RETIRED_CHANNELS,  # noqa: E402
-                                CHANNEL_SIGNATURE, CHANNELS, MANIFEST, SIGNATURE, AdminFile, Channel, ReleaseError,
-                                parse_admin, sha256_file, verify_admin, verify_channel, verify_release)
+                                CHANNEL_SIGNATURE, CHANNELS, FLAGS, MANIFEST, SIGNATURE, AdminFile, Channel,
+                                ReleaseError, parse_admin, sha256_file, verify_admin, verify_channel, verify_release)
 
 GITHUB = "UNITY-Physics/hyperwheel-grip"
 SIGNERS = REPO / "release" / "allowed_signers"
@@ -84,6 +84,10 @@ def cmd_release(args) -> int:
         manifest, signer, _, _ = checked_tar(args.tar, args.signers)
     except ReleaseError as e:
         return fail(str(e))
+    if set(manifest.flags) != set(FLAGS):
+        # Pis flashed with an older image take their first update with that image's updater, which refuses
+        # any other flag. A new flag waits for a new image.
+        return fail(f"the manifest's flags must be exactly {', '.join(FLAGS)} until a new image is decided")
     with tempfile.TemporaryDirectory() as tmp:
         folder = unpack(args.tar, Path(tmp))
         notes = (f"Hyperwheel {manifest.version}, signed by {signer}. Components: "

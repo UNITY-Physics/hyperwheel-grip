@@ -141,6 +141,8 @@ def test_first_install_on_a_fresh_pi(tmp_path, key, signers, pi):
     assert fake.ran("useradd")[0][-1] == "hyperwheel" and "--system" in fake.ran("useradd")[0]
     apt = fake.ran("apt-get")[0]
     assert sum(a.endswith(".deb") for a in apt) == 3  # a first release: its OS updates too
+    # a power cut during an earlier apt run would leave dpkg interrupted, and apt would refuse
+    assert fake.commands.index(["dpkg", "--configure", "-a"]) < fake.commands.index(apt)
     # apt sees no repository, or it would prefer a repository's copy of the same version and need the network
     assert {"Dir::Etc::sourcelist=/dev/null", "Dir::Etc::sourceparts=/dev/null"} <= set(apt)
     assert any(a.startswith("Dir::State::lists=") and "/var/lib/apt" not in a for a in apt)

@@ -162,3 +162,12 @@ def test_lock_files_agree():
     locked = {line.split()[1].rsplit("_", 1)[0] for line in (REPO / "release/debs.lock").read_text().splitlines()
               if line and not line.startswith("#")}
     assert listed == locked
+
+
+def test_a_flag_this_version_does_not_know_is_ignored_while_off_and_refused_when_on(tmp_path, signer, signers):
+    folder = make_release(tmp_path, signer, flags={**{f: False for f in FLAGS}, "needs_reboot": False})
+    assert verify_release(folder, signers)[0].flags["needs_reboot"] is False
+    (tmp_path / "on").mkdir()
+    folder = make_release(tmp_path / "on", signer, flags={**{f: False for f in FLAGS}, "needs_reboot": True})
+    with pytest.raises(ReleaseError, match="needs_reboot, which this version doesn't know"):
+        verify_release(folder, signers)

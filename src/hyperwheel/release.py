@@ -104,8 +104,13 @@ def parse_manifest(text: str) -> Manifest:
     if channel not in CHANNELS:
         raise ReleaseError(f"the manifest's channel must be one of {', '.join(CHANNELS)}")
     flags = data.get("flags")
-    if not isinstance(flags, dict) or set(flags) != set(FLAGS) or not all(isinstance(v, bool) for v in flags.values()):
-        raise ReleaseError(f"the manifest's flags must be exactly {', '.join(FLAGS)}, each true or false")
+    if (not isinstance(flags, dict) or not set(FLAGS) <= set(flags)
+            or not all(isinstance(v, bool) for v in flags.values())):
+        raise ReleaseError(f"the manifest's flags must include {', '.join(FLAGS)}, each true or false")
+    if unknown := sorted(f for f, v in flags.items() if v and f not in FLAGS):
+        # A flag this code doesn't know may be ignored only while it's off.
+        raise ReleaseError(f"the release is marked {', '.join(unknown)}, which this version doesn't know. "
+                           "It needs a newer Hyperwheel")
     components = data.get("components")
     if not isinstance(components, dict) or not all(isinstance(k, str) and isinstance(v, str)
                                                    for k, v in components.items()):
