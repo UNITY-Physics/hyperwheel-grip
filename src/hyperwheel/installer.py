@@ -650,6 +650,7 @@ ExecStart=/opt/hyperwheel/current/venv/bin/hyperwheel run
 LoadCredential=keys:/etc/hyperwheel/keys
 LoadCredential=orthanc:/etc/hyperwheel/orthanc.json
 LoadCredential=scanner:/etc/hyperwheel/scanner.json
+SetCredential=scanner:{}
 Restart=on-failure
 RestartSec=30
 NoNewPrivileges=yes

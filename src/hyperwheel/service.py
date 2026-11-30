@@ -23,17 +23,29 @@ from pathlib import Path
 from . import reach
 from .config import Routing, SiteConfig
 from .dashboard import HEARTBEAT, clock_synced
-from .keys import KeyStore, read_secret_json
+from .keys import KeyMissing, KeyStore, read_secret_json
 from .orthanc import Orthanc, OrthancClient, OrthancError
 from .organiser import Organiser
 from .hostkeys import HostKeyBook
-from .rawpull import RawPuller, ScannerFiles, SshScanner
+from .rawpull import LoginRefused, RawPuller, ScannerFiles, SshScanner
 from .state import StateError, Store
 from .uploader import Uploader
 
 log = logging.getLogger("hyperwheel.service")
 
 ETC = Path("/etc/hyperwheel")
+
+
+def scanner_password() -> str:
+    """The RRDF password. None set (it can be skipped at setup) counts as a refused login, so the
+    alert says how to set it and the rest of the round goes on."""
+    try:
+        password = read_secret_json("scanner", ETC / "scanner.json").get("password")
+    except KeyMissing:
+        password = None
+    if not password:
+        raise LoginRefused("no RRDF password is set on this Pi")
+    return password
 
 
 class Service:
@@ -69,8 +81,7 @@ class Service:
 
     def _scanner(self, book: HostKeyBook) -> ScannerFiles:
         s = self.site.scanner
-        return SshScanner(s.host, s.port, s.username, lambda: read_secret_json("scanner", ETC / "scanner.json")["password"],
-                          book.seen, s.rrdf_dir, s.timeout_s)
+        return SshScanner(s.host, s.port, s.username, scanner_password, book.seen, s.rrdf_dir, s.timeout_s)
 
     # ---- one round of each loop (also used by tests) -----------------------------------
 
