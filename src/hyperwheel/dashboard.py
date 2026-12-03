@@ -110,12 +110,17 @@ def strip_text(strip: dict | None) -> str:
     return text + f" RRDF {n(r['scanner'])} on the scanner, {r['pi']} on the Pi, {r['grip']} on GRIP."
 
 
-def _transfer(cards: list[dict]) -> dict | None:
+# How long the finished transfer view stays after the last file reached GRIP.
+FINISHED_SHOWN_S = 60
+
+
+def _transfer(cards: list[dict], newest_done_at: float | None, now: float) -> dict | None:
     """The Pi's one transfer view: where the files of the sessions still in progress are, Scanner -> Pi -> GRIP.
-    With nothing in progress, the newest session as finished, until the next one starts. None with no sessions."""
+    With nothing in progress, the newest session as finished, for a minute after its last file reached GRIP.
+    None otherwise."""
     moving = [c["strip"] for c in cards if c["strip"]]
     if not moving:
-        if not cards:
+        if not cards or newest_done_at is None or now - newest_done_at > FINISHED_SHOWN_S:
             return None
         newest = cards[0]
         dicom = sum(x["on_grip"] for x in newest["series"])
@@ -140,7 +145,9 @@ def _transfer(cards: list[dict]) -> dict | None:
 
 def _bar(strips: list[dict]) -> float | None:
     """How much is on GRIP, by bytes: RRDF files are far bigger than DICOM, so a count would race ahead and then
-    crawl. None until every count is known (images all in, folders listed), so the bar never jumps back."""
+    crawl. None until every count is known (images all in, folders listed), so it never jumps back for a session.
+    shortcut: it covers the sessions still in progress, so it drops when an older one finishes while a newer one is
+    still uploading. Keeping finished sessions in the sum would need stored state."""
     if any(s["dicom"]["pi"] is None or (s["rrdf"] and s["rrdf"]["scanner"] is None) for s in strips):
         return None
     on_grip, total = (sum(s["bytes"][i] for s in strips) for i in (0, 1))
@@ -222,8 +229,10 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
     # Uploads can't move now: the service isn't running, there's no internet, or the clock isn't set.
     offline = not running or scanner_down or links.internet_down(now) or clock_synced is False
     receiving_ok = running and not scanner_down
-    fetching_ok = receiving_ok and not any(f.code == "RAW_LOGIN_REFUSED" for f in store.open_flags())
+    fetching_ok = receiving_ok and not any(f.code in ("RAW_LOGIN_REFUSED", "RAW_PULL_FAILING")
+                                           for f in store.open_flags())
     cards, receiving, fetching = [], resent, False
+    newest_done_at = None  # when the newest shown session's last file changed: for the finished transfer view
     stuck = False  # something of a shown session isn't on GRIP and isn't waiting to upload (refused, or held)
     for s in sorted(studies, key=lambda s: (s.study_date or "", s.study_time or ""), reverse=True):
         project = routing.label(s.project) if s.project else _routed_project(routing, s.operators_name)
@@ -251,6 +260,8 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         strip = _strip(s.state, dicom, rrdf, waiting, raw_pending, receiving_ok=receiving_ok,
                        fetching_ok=fetching_ok, offline=offline, key_blocked=bool(key and key[0] in _KEY_BLOCKED))
         series, rrdf_files = _sequences(dicom, rrdf)
+        if not cards:
+            newest_done_at = max((f.updated_at for f in files), default=s.updated_at)
         cards.append({
             "id": s.id,
             "session": _label(s.study_date, s.study_time),
@@ -353,7 +364,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         "attention": attention,
         "general": general,
         "studies": cards,
-        "transfer": _transfer(cards),
+        "transfer": _transfer(cards, newest_done_at, now),
         "keys": keys,
         "free_gb": round(free_gb, 1) if free_gb is not None else None,
         "upload_mb_s": speed.average_mb_s(store),
@@ -508,7 +519,9 @@ PAGE = """<!doctype html>
   .study-head { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:baseline; }
   .study-title { font-weight:600; font-size:19px; }
   .meta { color:var(--sub); font-size:15px; }
-  .transfer { margin-top:16px; max-width:440px; }
+  .twrap { overflow:hidden; transition:height .5s ease, opacity .5s ease; }
+  @media (prefers-reduced-motion: reduce) { .twrap { transition:none; } }
+  .transfer { padding-top:16px; max-width:440px; }
   .transfer svg { display:block; width:100%; }
   .transfer .leg { stroke:#d3d1c7; stroke-width:2; fill:none; }
   .transfer .leg.held { stroke:#ef9f27; }
@@ -547,7 +560,7 @@ PAGE = """<!doctype html>
     <h1 id="headline">Loading…</h1>
     <p class="sub" id="subline"></p>
     <div id="safe" class="safe" hidden></div>
-    <div id="transfer" class="transfer" hidden>
+    <div id="transfer" class="twrap" hidden><div class="transfer">
       <svg viewBox="0 0 400 72" aria-hidden="true">
         <line id="leg-in" class="leg" x1="95" y1="38" x2="172" y2="38"/>
         <line id="leg-out" class="leg" x1="228" y1="38" x2="299" y2="38"/>
@@ -571,7 +584,7 @@ PAGE = """<!doctype html>
         <div class="tbar"><div id="t-bar"></div></div>
         <div class="tsum" id="t-sum"></div>
       </div>
-    </div>
+    </div></div>
     <div id="general"></div>
   </section>
   <h2>Sessions</h2>
@@ -603,9 +616,35 @@ function flags(parent, list) {
 function counted(n, kind) {
   return (n === null ? "\u2026" : n) + " " + kind;
 }
-function transfer(t) {
+// Fades and collapses (or fades in and grows) over half a second, so the sessions below glide. Under reduced
+// motion, or at the first draw, it just appears or disappears.
+let transferShown = null;
+function showTransfer(show) {
   const box = document.getElementById("transfer");
-  box.hidden = !t;
+  if (show === transferShown) return;
+  const first = transferShown === null;
+  transferShown = show;
+  if (first || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    box.hidden = !show;
+    box.style.height = box.style.opacity = "";
+    return;
+  }
+  box.hidden = false;
+  box.style.height = (show ? 0 : box.scrollHeight) + "px";
+  box.style.opacity = show ? "0" : "1";
+  box.getBoundingClientRect();  // start the transition from here
+  box.style.height = (show ? box.scrollHeight : 0) + "px";
+  box.style.opacity = show ? "1" : "0";
+  box.addEventListener("transitionend", function done(e) {
+    if (e.propertyName !== "height") return;
+    box.removeEventListener("transitionend", done);
+    if (transferShown !== show) return;  // turned round meanwhile
+    box.style.height = "";
+    if (!show) box.hidden = true;
+  });
+}
+function transfer(t) {
+  showTransfer(!!t);
   if (!t) return;
   const set = (id, text) => { document.getElementById(id).textContent = text; };
   set("t-sr", counted(t.scanner.rrdf, "RRDF"));

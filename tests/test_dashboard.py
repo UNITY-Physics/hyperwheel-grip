@@ -484,6 +484,9 @@ def test_the_transfer_view_moves_only_where_files_move_and_turns_amber_where_the
     env.store.raise_flag("RAW_LOGIN_REFUSED", "The scanner refused the RRDF login.", level="alert")
     assert lines() == (False, True, True, False)  # RRDF held on the scanner: amber, no dots
     env.store.clear_flags("RAW_LOGIN_REFUSED")
+    env.store.raise_flag("RAW_PULL_FAILING", "RRDF can't be fetched from the scanner.", level="alert")
+    assert lines() == (False, True, True, False)  # fetching keeps failing while the scanner answers: the same
+    env.store.clear_flags("RAW_PULL_FAILING")
 
     env.store.set_key_status(PROJECT, "rejected")
     assert lines() == (True, False, False, True)  # held on the Pi until a working key is set
@@ -512,6 +515,26 @@ def test_the_bar_counts_bytes_and_waits_for_the_first_listing(env):
     t = snap(env)["transfer"]
     assert t["bar"] == pytest.approx(0.1)  # 1 of 3 files, but 100 of 1000 bytes
     assert 'document.getElementById("t-progress").hidden = t.bar === null;' in dashboard.SCRIPT
+
+
+def test_the_finished_view_stays_a_minute_then_fades_and_a_new_session_brings_it_back(env):
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.12", state="uploaded", project=PROJECT, stable_at=env.clock(),
+                                raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="deleted", study_id=study.id, sop_uid="1.2.12.1", size=9)
+    env.advance(59)
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    assert snap(env)["transfer"]["done"]
+    env.advance(2)
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    s = snap(env)
+    assert s["transfer"] is None and s["headline"] == "Everything is on GRIP"  # the headline stays
+    env.store.add_study("1.2.13", state="receiving", project=None, operators_name="site_a/sandbox")
+    assert snap(env)["transfer"]["in"]  # a new session: back again
+    script, page = dashboard.SCRIPT, dashboard.PAGE
+    assert ".twrap { overflow:hidden; transition:height .5s ease, opacity .5s ease; }" in page
+    assert "@media (prefers-reduced-motion: reduce) { .twrap { transition:none; } }" in page
+    assert 'window.matchMedia("(prefers-reduced-motion: reduce)").matches' in script
 
 
 def test_one_transfer_view_updated_in_place_and_still_under_reduced_motion():
