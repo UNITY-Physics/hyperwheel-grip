@@ -184,9 +184,22 @@ matched folder is fetched, unless GRIP would refuse its name (empty or only
 spaces, a `/`, `\` or `..` in it, or over 255 bytes, or a
 space at either end): that one stays on
 the scanner and is flagged. Names stay unchanged. A file is pulled only once
-its size is the same on two listings. Folders are checked again for late files
-for 7 days. Releases before 0.1.16 held some raw files as unassigned: on
-update, they move into the study their folder names.
+its size is the same on two listings. Releases before 0.1.16 held some raw
+files as unassigned: on update, they move into the study their folder names.
+
+RRDF is the raw data the scanner makes the DICOM from, so a study's RRDF is in
+its folder before its DICOM arrives. The Pi reads the scanner only when there
+is a reason to:
+
+- once a study's DICOM has finished arriving, the folder is listed until
+  everything in it is fetched (normally two logins, because of the size
+  check). More DICOM for the study later, a second part, means a listing
+  again, so the last send always finds every file;
+- while the scanner can't be reached, a try every 3 minutes, until the study
+  is archived 7 days after its DICOM arrived. After that it is listed only if
+  more DICOM for it arrives. RRDF not fetched by then stays on the scanner.
+
+A scan that sends no DICOM isn't supported: its RRDF stays on the scanner.
 
 File modification times on the scanner are not used: they are shown in a
 different time zone from the names.

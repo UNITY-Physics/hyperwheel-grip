@@ -49,6 +49,7 @@ from .grip.errors import GripError, KeyRejected
 from .grip.http import TokenManager
 from .ids import is_login, is_project_name, is_uid, login_from_operators_name
 from .keys import Credentials, KeyMissing, KeyProblem, KeyStore
+from . import rawpull
 from .state import DONE_FILE_STATES, Store
 
 SERVICE = "hyperwheel.service"
@@ -733,7 +734,7 @@ class Datasets:
                 failing = any(f.code in ("RAW_PULL_FAILING", "RAW_LOGIN_REFUSED") for f in store.open_flags())
             finally:
                 store.close()
-        return len(sessions) if failing else len([s for s in sessions if s.raw_checked_at is None])
+        return len(sessions) if failing else len([s for s in sessions if rawpull.listing_due(s)])
 
     def _open_for_change(self) -> Store | None:
         """The state store, to change. A store that exists but can't be opened stops the command: what's waiting

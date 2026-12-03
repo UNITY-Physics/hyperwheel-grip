@@ -135,6 +135,8 @@ def test_fetched_name_with_a_different_size_is_flagged_not_fetched(env, scanner,
     assert row.state == "deleted"
 
     raw(scanner, FOLDER, RAW_FIRST[0], size=310_000)  # same name, different size on the scanner
+    env.advance(60 * 60)
+    send(env, uid, SECOND[:1])  # a second part: its listing sees it
     pull(env, scanner)
     assert len(scanner.reads) == 1  # not fetched again
     assert env.store.rrdf_file(FOLDER, RAW_FIRST[0]).size == 300_000

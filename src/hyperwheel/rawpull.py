@@ -19,7 +19,18 @@ time in a file's name, and not the next study's start.
   in the folder are fetched, and they join the same study.
 - A file already fetched that shows up again with a different size is
   flagged, not fetched again: the Pi doesn't guess which version is right.
-- Folders are checked for 7 days after their study's DICOM arrived.
+
+When the scanner is read. RRDF is the raw data the scanner makes the DICOM
+from, so a study's RRDF is in its folder before its DICOM arrives.
+
+- Once a study's DICOM has finished arriving, its folder is listed until
+  nothing in it waits: every file fetched, or flagged and left on the scanner.
+  More DICOM for the study later, a second part, means a listing again. The
+  last send therefore always finds every file.
+- While the scanner can't be reached, the Pi tries again every few minutes
+  until the study is archived, 7 days after its DICOM arrived. After that it
+  is listed only if more DICOM for it arrives. RRDF not fetched by then stays
+  on the scanner.
 
 Releases before 0.1.16 held some raw files as "unassigned" (in
 ``stagingArea/_unassigned/``). They move into their study (``adopt_held``).
@@ -54,6 +65,13 @@ _SETTLED = ("checking", "held", "ready", "uploading", "uploaded")
 _BLOCK = 1024 * 1024
 
 
+def listing_due(study: Study) -> bool:
+    """The study's DICOM has finished arriving and its scanner folder hasn't been listed since.
+
+    No time comparison: each send clears raw_checked_at, so a clock that steps back can't skip a listing."""
+    return study.stable_at is not None and study.raw_checked_at is None
+
+
 class ScannerError(Exception):
     """The scanner could not be reached or read. Safe to log."""
 
@@ -80,6 +98,8 @@ class RawPuller:
     # After a refused login, wait this long before trying again: repeated failed
     # logins could get the account locked on the scanner.
     LOGIN_RETRY_S = 15 * 60
+    # After the scanner couldn't be reached or read, wait this long before trying again.
+    RETRY_S = 3 * 60
 
     def __init__(self, store: Store, site: SiteConfig, connect: Callable[[], ScannerFiles], *,
                  clock: Callable[[], float] = time.time,
@@ -91,6 +111,7 @@ class RawPuller:
         self.free_bytes = free_bytes or (lambda p: shutil.disk_usage(p).free)
         self._failing_since: float | None = None
         self._login_refused_at: float | None = None
+        self._retry_at: float | None = None
 
     # ---- one pass -----------------------------------------------------------------
 
@@ -104,6 +125,8 @@ class RawPuller:
             return report
         if self._login_refused_at is not None and self.clock() - self._login_refused_at < self.LOGIN_RETRY_S:
             return report  # don't try the refused login again yet
+        if self._retry_at is not None and self.clock() < self._retry_at:
+            return report  # the scanner couldn't be reached just now
         try:
             scanner = self.connect()
         except LoginRefused:
@@ -129,16 +152,17 @@ class RawPuller:
         finally:
             scanner.close()
         self._failing_since = None
+        self._retry_at = None
         self.store.clear_flags("RAW_PULL_FAILING")
         return report
 
     def _watched(self) -> list[Study]:
-        cutoff = self.clock() - self.site.rrdf.watch_days * 86400
-        return [s for s in self.store.studies(states=_SETTLED)
-                if s.project and s.stable_at is not None and s.stable_at >= cutoff]
+        """Studies whose folder is to be listed now."""
+        return [s for s in self.store.studies(states=_SETTLED) if s.project and listing_due(s)]
 
     def _failed(self, why: str, watched: list[Study]) -> None:
         now = self.clock()
+        self._retry_at = now + self.RETRY_S
         if self._failing_since is None:
             self._failing_since = now
         log.warning("RRDF: can't read the scanner (%s). Will try again", why)
@@ -162,6 +186,7 @@ class RawPuller:
                 continue  # unrouted, held without a project, or past the watch period
             study = routed[0]  # a folder is one exam: its StudyDate and StudyTime are one study's
             seen_folders.add(study.id)
+            waits = False  # a file still to check on a second listing, or to fetch once there's disk space
             for name, size in scanner.list_files(folder):
                 if not name.endswith(".h5"):
                     continue
@@ -183,18 +208,19 @@ class RawPuller:
                     else:
                         self.store.update_file(row.id, size=size)
                     report.waiting += 1
+                    waits = True
                     continue
-                self._pull(scanner, folder, row, study, report)
-            self.store.update_study(study.id, raw_checked_at=self.clock())
+                if not self._pull(scanner, folder, row, study, report):
+                    waits = True
+            if not waits:
+                self.store.update_study(study.id, raw_checked_at=self.clock())
 
         for study in watched:
             if study.id in seen_folders:
                 continue
             # The scanner makes DICOM from raw data, so a study's raw data is on the scanner before its DICOM
-            # arrives. No folder now means no raw data: the study is complete without it. It's still watched,
-            # in case a folder turns up.
-            if study.raw_checked_at is None:
-                self.store.update_study(study.id, raw_checked_at=self.clock())
+            # arrives. No folder now means no raw data: the study is complete without it.
+            self.store.update_study(study.id, raw_checked_at=self.clock())
 
     def _changed_on_scanner(self, folder: str, row: File, size: int) -> None:
         ref = f"{folder}/{row.name}"
@@ -253,6 +279,7 @@ class RawPuller:
     # ---- one file -----------------------------------------------------------------
 
     def _pull(self, scanner: ScannerFiles, folder: str, row: File, study: Study, report: PullReport) -> bool:
+        """Fetch one file. False: try again on a later listing (the disk is nearly full)."""
         directory = self.site.staging_dir / study.project / study.study_uid / "RRDF"
         directory.mkdir(parents=True, exist_ok=True)
         stop = int(self.site.disk.stop_free_gb * 1024 ** 3)
@@ -275,7 +302,7 @@ class RawPuller:
             self.store.raise_flag("RAW_NAME_CLASH", f"RRDF file {row.name} from scanner folder {folder} has the same "
                                   "name as a file already on the Pi. It was not fetched.", level="alert",
                                   ref=f"{folder}/{row.name}")
-            return False
+            return True  # flagged and left on the scanner: listing again won't change it
 
         part = directory / f".hyperwheel-{row.id}.part"  # short: a name near the limit still fits
         digest = hashlib.sha256()

@@ -375,3 +375,23 @@ def test_a_session_sent_again_that_never_finished_stops_counting_as_receiving_af
     env.advance(STUCK_S + 1)
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     assert snap(env)["on_pi_complete"]
+
+
+
+def test_a_listing_that_is_due_holds_safe_to_switch_off(env, scanner):
+    """Before the first listing, and again once a second part has finished arriving."""
+    from hyperwheel.organiser import Organiser
+    from hyperwheel.rawpull import RawPuller
+    svc = service(env, scanner)
+    organiser = Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock)
+    puller = RawPuller(env.store, env.site, scanner.connect, clock=env.clock, free_bytes=lambda p: 10 ** 12)
+    uid = phantom_study(env)
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    assert not snap(env)["safe_to_switch_off"]  # its folder not listed yet
+    svc.local_round(env.store, organiser, puller)
+    svc.upload_round(env.uploader())
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    assert snap(env)["safe_to_switch_off"]
+    study = env.store.study_by_uid(uid)
+    env.store.update_study(study.id, stable_at=env.clock(), raw_checked_at=None)  # a second part finished arriving
+    assert not snap(env)["safe_to_switch_off"]

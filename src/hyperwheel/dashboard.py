@@ -28,6 +28,7 @@ from . import connect, hostkeys, reach, speed
 from .config import DashboardSettings, Routing, SiteConfig
 from .ids import login_from_operators_name
 from .organiser import STUCK_S
+from .rawpull import listing_due
 from .state import PENDING_FILE_STATES, Store
 
 log = logging.getLogger("hyperwheel.dashboard")
@@ -125,7 +126,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         rrdf = [f for f in files if f.kind == "rrdf" and f.state != "seen"]
         folder = f"rrdf_{s.study_date}_{(s.study_time or '')[:6]}"
         raw_waiting = len([f for f in store.files(kind="rrdf", states=("seen",)) if f.scanner_folder == folder])
-        raw_pending = site.rrdf.enabled and (raw_waiting > 0 or (s.raw_checked_at is None and bool(s.project)))
+        raw_pending = site.rrdf.enabled and (raw_waiting > 0 or (listing_due(s) and bool(s.project)))
         if s.state in ("receiving", "stable", "checking"):
             receiving = True
         elif raw_pending and s.state != "held":
