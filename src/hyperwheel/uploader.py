@@ -63,6 +63,7 @@ from pathlib import Path
 import requests
 
 from . import reach, speed
+from .release import sha256_file
 from .config import Project, Routing, SiteConfig
 from .grip import (AuthFailed, GripApi, Http, KeyRejected, Refused, Stored, TokenManager, Transient, stored_instance,
                    stored_raw)
@@ -404,7 +405,7 @@ class Uploader:
             self._refuse(f, "RAW_FILE_EMPTY", "RRDF file is empty (kept for a person to check)")
             return
         if f.sha256 is None:  # pulled by a release that didn't hash raw files: hash it now, to check GRIP's copy
-            f = self.store.update_file(f.id, sha256=_sha256_file(f.path or ""))
+            f = self.store.update_file(f.id, sha256=sha256_file(f.path or ""))
         chunk_bytes = self._chunk_bytes
         last_chunk_start = ((size - 1) // chunk_bytes) * chunk_bytes
         try:
@@ -678,14 +679,6 @@ class Uploader:
 def _reported(stored: Stored) -> bool:
     """GRIP gave both a SHA-256 and a size for its copy."""
     return stored.sha256 is not None and stored.size is not None
-
-
-def _sha256_file(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for piece in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(piece)
-    return digest.hexdigest()
 
 
 def _label(f: File) -> str:
