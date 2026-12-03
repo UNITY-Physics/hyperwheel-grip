@@ -160,9 +160,12 @@ def test_status_prints_the_notice(env, capsys, monkeypatch):
                     f'state_db = "{env.site.state_db}"\nkeys_dir = "{env.site.keys_dir}"\n'
                     '[grip]\napi_base_url = "https://grip.example.org/api"\ntoken_url = "https://grip.example.org/api/get/token"\n')
     routing.write_text("schema_version = 1\n")
+    study = env.store.add_study("1.2.77", state="ready", raw_checked_at=env.clock())  # a session on the page too
+    env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.77.1")
     assert entry.main(["--site", str(site), "--routing", str(routing), "status"]) == 0
     out = capsys.readouterr().out
     assert "  [notice] At " in out and fingerprint(KEY_B)[:19] in out
+    assert "  DICOM 1 on the Pi, 0 on GRIP. No RRDF." in out
 
 
 # ---- a real SSH connection: two scanners on one address ---------------------------------------

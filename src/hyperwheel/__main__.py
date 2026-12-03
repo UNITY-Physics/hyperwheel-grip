@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import cli, unexpected
 from .config import ConfigError, load_routing, load_site
-from .dashboard import clock_synced, serve, serve_not_set_up, snapshot
+from .dashboard import clock_synced, serve, serve_not_set_up, snapshot, strip_text
 from .state import Store
 
 
@@ -120,7 +120,8 @@ def _main(argv: list[str]) -> int:
         print(f"  [{f['level']}] {f['text']}")
     for st in s["studies"]:
         print(f"\n{st['session']}  {st['project']}  {st['state']}")
-        print(f"  {st['dicom']['text']}. {st['raw']['text']}.")
+        if text := strip_text(st["strip"]):
+            print(f"  {text}")
         for f in st["flags"]:
             print(f"  [{f['level']}] {f['text']}")
     print("\nGRIP datasets:" if s["keys"] else "\nGRIP datasets: none yet")

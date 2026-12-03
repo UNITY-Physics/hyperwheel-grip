@@ -89,6 +89,21 @@ def _strip(state: str, dicom: list, rrdf: list, raw_waiting: int, raw_pending: b
     return {"dicom": dicom_row, "rrdf": rrdf_row}
 
 
+def strip_text(strip: dict | None) -> str:
+    """The progress strip in words, for ``hyperwheel status``. Empty once everything is on GRIP."""
+    if strip is None:
+        return ""
+
+    def n(value: int | None) -> str:
+        return "not counted yet" if value is None else str(value)
+
+    d, r = strip["dicom"], strip["rrdf"]
+    text = f"DICOM {n(d['pi'])} on the Pi, {d['grip']} on GRIP."
+    if r is None:
+        return text + " No RRDF."
+    return text + f" RRDF {n(r['scanner'])} on the scanner, {r['pi']} on the Pi, {r['grip']} on GRIP."
+
+
 _RRDF_NAME = re.compile(r"^(.*)_rrdf_(\d{8}_\d{6})\.h5$")
 
 
