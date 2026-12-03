@@ -15,8 +15,8 @@ Study states
     uploading   files are going up (all DICOM first, then raw files)
     uploaded    every known file confirmed by GRIP and deleted locally;
                 more DICOM (a second part) or its RRDF can still come
-    archived    7 days on: patient data removed, still takes a second part
-                and RRDF the scanner couldn't give before
+    archived    7 days on: patient data removed, and its RRDF folder is never
+                listed again
 
 A new instance sends a study back to ``receiving``; a late raw file sends it
 back to ``uploading``. Sessions on GRIP never close.

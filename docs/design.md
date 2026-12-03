@@ -195,9 +195,9 @@ is a reason to:
   everything in it is fetched (normally two logins, because of the size
   check). More DICOM for the study later, a second part, means a listing
   again, so the last send always finds every file;
-- while the scanner can't be reached, a try every 3 minutes, for as long as it
-  takes. A study archived meanwhile is still listed, and its RRDF goes up by
-  its StudyInstanceUID.
+- while the scanner can't be reached, a try every 3 minutes, until the study
+  is archived 7 days after its DICOM arrived. An archived study is never
+  listed again: RRDF not fetched by then stays on the scanner.
 
 A scan that sends no DICOM isn't supported: its RRDF stays on the scanner.
 

@@ -27,10 +27,9 @@ from, so a study's RRDF is in its folder before its DICOM arrives.
   nothing in it waits: every file fetched, or flagged and left on the scanner.
   More DICOM for the study later, a second part, means a listing again. The
   last send therefore always finds every file.
-- While the scanner can't be reached, the Pi tries again every few minutes,
-  for as long as it takes. A study archived meanwhile (7 days after its
-  DICOM, patient data cleared) is still listed, and its RRDF goes up by its
-  StudyInstanceUID like any other.
+- While the scanner can't be reached, the Pi tries again every few minutes
+  until the study is archived, 7 days after its DICOM arrived. An archived
+  study is never listed again: RRDF not fetched by then stays on the scanner.
 
 Releases before 0.1.16 held some raw files as "unassigned" (in
 ``stagingArea/_unassigned/``). They move into their study (``adopt_held``).
@@ -62,7 +61,6 @@ from .state import File, Store, Study
 log = logging.getLogger("hyperwheel.rawpull")
 
 _SETTLED = ("checking", "held", "ready", "uploading", "uploaded")
-_PULLABLE = (*_SETTLED, "archived")  # archived: its 7 days passed before the scanner could be read
 _BLOCK = 1024 * 1024
 
 
@@ -157,7 +155,7 @@ class RawPuller:
 
     def _watched(self) -> list[Study]:
         """Studies whose folder is to be listed now."""
-        return [s for s in self.store.studies(states=_PULLABLE) if s.project and listing_due(s)]
+        return [s for s in self.store.studies(states=_SETTLED) if s.project and listing_due(s)]
 
     def _failed(self, why: str, watched: list[Study]) -> None:
         now = self.clock()
@@ -180,7 +178,7 @@ class RawPuller:
             matches = [s for s in studies if starts.get(s.id) == folder_time]
             if not matches or any(m.state in ("receiving", "stable") for m in matches):
                 continue  # not ours, or its DICOM is still arriving
-            routed = [m for m in matches if m.project and m.state in _PULLABLE and m.id in watched_ids]
+            routed = [m for m in matches if m.project and m.state in _SETTLED and m.id in watched_ids]
             if not routed:
                 continue  # unrouted, held without a project, or past the watch period
             study = routed[0]  # a folder is one exam: its StudyDate and StudyTime are one study's
@@ -245,7 +243,7 @@ class RawPuller:
     def _adopt(self, row: File, report: PullReport | None) -> None:
         when = rrdf_folder_time(row.scanner_folder or "")
         # Archived too: a held file never let its study finish, but the study was archived after 7 days all the same.
-        study = next((s for s in self.store.studies(states=_PULLABLE) if s.project and when is not None
+        study = next((s for s in self.store.studies(states=(*_SETTLED, "archived")) if s.project and when is not None
                       and parse_datetime(s.study_date, s.study_time) == when), None)
         if study is None:
             return
@@ -324,7 +322,7 @@ class RawPuller:
         sha = digest.hexdigest()
         self.store.move_file(row.id, "pulled", study_id=study.id, path=str(final), sha256=sha)
         current = self.store.study(study.id)
-        if current.state in ("uploaded", "archived"):
+        if current.state == "uploaded":
             self.store.move_study(study.id, "uploading")
         report.pulled += 1
         log.info("RRDF file %s: fetched for study %s", row.name, study.study_uid)

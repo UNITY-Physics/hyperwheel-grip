@@ -481,7 +481,7 @@ def test_a_second_part_is_listed_again(env, scanner):
     assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[5]).state == "pulled"
 
 
-def test_scanner_off_is_tried_every_few_minutes_for_as_long_as_it_takes(env, scanner):
+def test_scanner_off_is_tried_every_few_minutes(env, scanner):
     phantom_study(env)
     raw(scanner, FOLDER, PHANTOM_RAW[0])
     scanner.fail = True
@@ -490,7 +490,7 @@ def test_scanner_off_is_tried_every_few_minutes_for_as_long_as_it_takes(env, sca
         p.pull_once()
         env.advance(15)
     assert 15 <= scanner.attempts <= 21  # every 3 minutes, not every round
-    env.advance(10 * 86400)
+    env.advance(5 * 86400)  # off for days, within the 7
     scanner.fail = False
     p.pull_once()
     env.advance(15)
@@ -498,13 +498,12 @@ def test_scanner_off_is_tried_every_few_minutes_for_as_long_as_it_takes(env, sca
     assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "pulled"
 
 
-def test_rrdf_of_a_session_archived_before_the_scanner_could_be_read_goes_to_that_session(env, scanner):
-    """After a scanner upgrade the RRDF password changes: the session is archived after 7 days (patient data
-    cleared, gone from the Upload Monitor), and its RRDF still goes up under its StudyInstanceUID once the new
-    password is set."""
+def test_an_archived_session_is_never_listed_again(env, scanner):
+    """After a scanner upgrade the RRDF password changes. Not set within 7 days: the session is archived all the
+    same (patient data cleared, off the Upload Monitor), and its RRDF stays on the scanner for good."""
     from hyperwheel.dashboard import HEARTBEAT, snapshot
     uid = phantom_study(env)
-    contents = {name: raw(scanner, FOLDER, name) for name in PHANTOM_RAW[:2]}
+    raw(scanner, FOLDER, PHANTOM_RAW[0])
     scanner.refuse_login = True
     p = puller(env, scanner)
     p.pull_once()
@@ -520,16 +519,12 @@ def test_rrdf_of_a_session_archived_before_the_scanner_could_be_read_goes_to_tha
     assert snap["studies"] == [] and snap["safe_to_switch_off"]
 
     scanner.refuse_login = False  # the new password is set
-    env.advance(RawPuller.LOGIN_RETRY_S)
-    p.pull_once()
-    env.advance(15)
-    p.pull_once()
-    assert env.store.study(study.id).state == "uploading"
-    env.uploader().run_once()
-    on_grip = env.fake.study_for(uid).raw
-    assert {name: bytes(on_grip[name].data) for name in contents} == contents
-    assert {f.state for f in env.store.files(study.id, kind="rrdf")} == {"deleted"}
-
+    tries = scanner.attempts
+    for _ in range(4 * 60):  # an hour of rounds
+        env.advance(15)
+        p.pull_once()
+    assert scanner.attempts == tries and scanner.reads == []
+    assert env.store.files(kind="rrdf") == [] and env.store.study(study.id).state == "archived"
 
 def test_a_file_that_cant_be_fetched_doesnt_keep_the_pi_logging_in(env, scanner):
     """One that vanished from the scanner before its second listing, and one with a clashing name: neither
