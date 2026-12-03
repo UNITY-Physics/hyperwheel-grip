@@ -894,3 +894,25 @@ def test_a_damaged_release_on_hold_stays(damaged):
     damaged.check()
     second = damaged.check()
     assert "on hold" in second.stdout and damaged.current() == "0.1.28" and damaged.runs() == []
+
+
+def test_the_probe_catches_an_emptied_main_module(tmp_path):
+    """python -m hyperwheel runs __main__.py: emptied by a power cut, it runs and does nothing, so the script's
+    probe must import what the check runs, not just the updater."""
+    import re
+    import shutil
+    import sys
+
+    from hyperwheel.installer import UNITS
+    probe = re.search(r'python" -c "([^"]+)"', UNITS["hyperwheel-update-check.sh"]).group(1)
+    src = Path(__file__).resolve().parents[1] / "src" / "hyperwheel"
+    results = []
+    for emptied in (False, True):
+        site = tmp_path / ("emptied" if emptied else "intact")
+        shutil.copytree(src, site / "hyperwheel")
+        if emptied:
+            (site / "hyperwheel" / "__main__.py").write_text("")
+        run = subprocess.run([sys.executable, "-c", probe], capture_output=True,
+                             env={**os.environ, "PYTHONPATH": str(site)})
+        results.append(run.returncode)
+    assert results[0] == 0 and results[1] != 0

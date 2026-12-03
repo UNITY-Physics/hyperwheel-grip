@@ -679,8 +679,9 @@ opt=$root/opt/hyperwheel
 state=$root/var/lib/hyperwheel-update
 broken=$state/current-broken
 mkdir -p "$state"
-# An import, not just "did it run": an emptied file runs and does nothing.
-if "$opt/current/venv/bin/python" -c "import hyperwheel.updater" >/dev/null 2>&1; then
+# An import of what the check runs, not just "did it run": an emptied file runs and does nothing. The error,
+# which names the damaged file, goes to the journal.
+if "$opt/current/venv/bin/python" -c "from hyperwheel.__main__ import main; import hyperwheel.updater" >/dev/null; then
     rm -f "$broken"
     exec "$opt/current/venv/bin/python" -m hyperwheel update check
 fi
@@ -699,7 +700,8 @@ if [ -e "$root/etc/hyperwheel/update-hold" ]; then
     exit 1
 fi
 if [ -z "$previous" ] || [ "$previous" = "$current" ] ||
-        ! "$opt/previous/venv/bin/python" -c "import hyperwheel.updater" >/dev/null 2>&1; then
+        ! "$opt/previous/venv/bin/python" -c "from hyperwheel.__main__ import main; import hyperwheel.updater" \
+            >/dev/null 2>&1; then
     echo "ALERT: release $current can't run its update check, and there is no working release to go back to."
     exit 1
 fi
