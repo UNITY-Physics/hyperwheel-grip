@@ -453,6 +453,7 @@ def test_an_odd_series_number_never_breaks_the_page(env):
                            series_uid=f"1.2.11.9.{i}", series_number=number)
     assert [x["number"] for x in snap(env)["studies"][0]["series"]] == ["4", "\u00b2", ""]
 
+
 def test_the_strip_moves_only_where_files_move_and_shows_where_they_are_held(env):
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     study = env.store.add_study("1.2.9", state="uploading", project=PROJECT, study_date="20261027",
