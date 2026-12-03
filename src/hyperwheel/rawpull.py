@@ -508,10 +508,6 @@ class ScpReader:
                 raise ScannerError("unexpected answer from scp on the scanner")
         return bytes(line[:-1])
 
-    @property
-    def size(self) -> int:
-        return self._left
-
     def read(self, n: int) -> bytes:
         if self._left == 0:
             return b""

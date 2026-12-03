@@ -38,7 +38,6 @@ import json
 import logging
 import re
 import secrets
-import socket
 import ssl
 import sys
 import threading
@@ -320,27 +319,6 @@ class Viewer:
 
             # -- routes --
 
-            def do_GET(self):
-                self._route()
-
-            def do_HEAD(self):
-                self._route()
-
-            def do_POST(self):
-                self._route()
-
-            def do_PUT(self):
-                self._route()
-
-            def do_DELETE(self):
-                self._route()
-
-            def do_PATCH(self):
-                self._route()
-
-            def do_OPTIONS(self):
-                self._route()
-
             def _route(self):
                 path = urlsplit(self.path).path
                 if not self.path.startswith("/"):
@@ -354,8 +332,7 @@ class Viewer:
                     return self._send(303, b"", extra={"Location": LOGIN, "Set-Cookie": _cookie("", 0)})
                 account = viewer.sessions.account(self._token())
                 if account is None:
-                    body = self._drain()
-                    del body
+                    self._drain()
                     if self.command == "GET" and "text/html" in self.headers.get("Accept", ""):
                         return self._send(303, b"", extra={"Location": f"{LOGIN}?next={quote(self.path, safe='')}"})
                     return self._send(401, json.dumps({"message": "Sign in again."}).encode(), "application/json")
@@ -367,6 +344,8 @@ class Viewer:
                 if self.command == "POST" and self.path == UPLOAD:
                     return self._upload(account)
                 self._forward(account)
+
+            do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _route
 
             def _upload(self, account: str):
                 if not same_origin(self.headers.get("Origin"), self.headers.get("Host")):

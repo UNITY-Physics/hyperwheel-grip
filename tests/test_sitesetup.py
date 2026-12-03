@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import stat
 from pathlib import Path
@@ -426,7 +427,7 @@ def test_generated_passwords_are_three_readable_chunks_of_about_49_bits():
     assert len(made) == 2000
     assert all(passwords.PATTERN.fullmatch(p) for p in made)
     assert all(not set(p) & set("lcqwxy0123456789") for p in made)
-    assert 49 <= passwords.bits() < 50
+    assert 49 <= passwords.CHUNKS * math.log2(len(passwords.CONSONANTS) ** 3 * len(passwords.VOWELS) ** 2) < 50
     assert passwords.PATTERN.fullmatch("borak-kefim-tumos")
 
 

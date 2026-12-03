@@ -35,10 +35,6 @@ class InstanceInfo:
     def login(self) -> str | None:
         return login_from_operators_name(self.operators_name)
 
-    @property
-    def study_start(self) -> datetime | None:
-        return parse_datetime(self.study_date, self.study_time)
-
     def __repr__(self) -> str:
         return f"InstanceInfo(study={self.study_uid}, sop={self.sop_uid})"
 

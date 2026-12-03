@@ -856,10 +856,6 @@ def admin_check(layout: Layout, base_url: str) -> str:
     return line
 
 
-def cli_is_admin() -> bool:
-    from .cli import is_admin
-    return is_admin()
-
 
 def start_service() -> None:
     """Run one check in hyperwheel-update.service and wait for it to finish."""
@@ -889,7 +885,8 @@ def main(argv: list[str], paths: Paths | None = None) -> int:
         current = Updater(paths, "", "", Pi()).current_version()
         print(f"Release: {current or 'none'}" + (" (on hold)" if paths.hold.exists() else ""))
         print(f"Last check: {s.get('checked_at', '-')}, channel {s.get('channel', '-')}: {s['result']}")
-        if s.get("admin") and cli_is_admin():
+        from .cli import is_admin
+        if s.get("admin") and is_admin():
             print(f"{s['admin'][:1].upper()}{s['admin'][1:]}")
         return 0
     if os.geteuid() != 0 and paths.layout.root == Path("/"):
