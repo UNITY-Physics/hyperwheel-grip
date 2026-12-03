@@ -481,7 +481,6 @@ def test_a_second_part_is_listed_again(env, scanner):
     assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[5]).state == "pulled"
 
 
-
 def test_a_second_part_is_listed_even_if_the_clock_stepped_back(env, scanner):
     """A power cut between two parts: the Pi restarts with its clock behind, and the second part arrives before
     the clock is set from the network. Its RRDF is fetched all the same."""
@@ -514,6 +513,7 @@ def test_a_session_with_no_folder_is_listed_once(env, scanner):
         env.advance(15)
     assert scanner.connections == 1 and scanner.reads == []
 
+
 def test_scanner_off_is_tried_every_few_minutes(env, scanner):
     phantom_study(env)
     raw(scanner, FOLDER, PHANTOM_RAW[0])
@@ -531,9 +531,10 @@ def test_scanner_off_is_tried_every_few_minutes(env, scanner):
     assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "pulled"
 
 
-def test_an_archived_session_is_never_listed_again(env, scanner):
+def test_an_archived_session_isnt_listed_again_without_more_dicom(env, scanner):
     """After a scanner upgrade the RRDF password changes. Not set within 7 days: the session is archived all the
-    same (patient data cleared, off the Upload Monitor), and its RRDF stays on the scanner for good."""
+    same (patient data cleared, off the Upload Monitor), and its RRDF stays on the scanner unless more DICOM
+    for it arrives."""
     from hyperwheel.dashboard import HEARTBEAT, snapshot
     uid = phantom_study(env)
     raw(scanner, FOLDER, PHANTOM_RAW[0])
