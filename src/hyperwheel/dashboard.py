@@ -16,6 +16,7 @@ the admin, who opens it. That page changes nothing either.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import logging
 import threading
@@ -65,6 +66,30 @@ def _count_texts(state: str, dicom: list, rrdf: list, raw_pending: bool) -> tupl
     else:
         raw_text = f"RRDF {_on_grip(rrdf)}/{len(rrdf)} on GRIP" + (" (still fetching)" if raw_pending else "")
     return dicom_text, raw_text
+
+
+_RRDF_NAME = re.compile(r"^(.*)_rrdf_(\d{8}_\d{6})\.h5$")
+
+
+def _sequences(dicom: list, rrdf: list) -> tuple[list[dict], list[dict]]:
+    """A session's DICOM series and RRDF files, for its "Show sequences" lists. Only what the Pi recorded, so the
+    lists still work once the local copies are deleted. Not paired up: any linking happens on GRIP."""
+    by_series: dict[str, list] = {}
+    for f in dicom:
+        by_series.setdefault(f.series_uid or "", []).append(f)
+    series = []
+    for files in by_series.values():
+        number = next((f.series_number for f in files if f.series_number), "")
+        started = min((f.acquisition_time for f in files if f.acquisition_time), default="")
+        series.append(((int(number) if number.isdigit() else float("inf"), started),
+                       {"number": number, "description": files[0].series_description or "",
+                        "total": len(files), "on_grip": _on_grip(files)}))
+    files = []
+    for f in rrdf:
+        m = _RRDF_NAME.match(f.name)
+        files.append(((m.group(2) if m else "", f.name),
+                      {"name": m.group(1) if m else f.name, "on_grip": f.state in ("confirmed", "deleted")}))
+    return [s for _, s in sorted(series, key=lambda x: x[0])], [r for _, r in sorted(files, key=lambda x: x[0])]
 
 
 # Key states that stop a project's uploads (see uploader.check_keys).
@@ -135,7 +160,9 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             stuck = True
         flags = store.open_flags(study_id=s.id)
         dicom_text, raw_text = _count_texts(s.state, dicom, rrdf, raw_pending)
+        series, rrdf_files = _sequences(dicom, rrdf)
         cards.append({
+            "id": s.id,
             "session": _label(s.study_date, s.study_time),
             "project": project or "",
             "patient_id": s.patient_id if s.patient_id is not None else "",
@@ -145,6 +172,8 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             "raw": {"total": len(rrdf), "on_grip": _on_grip(rrdf),
                     "still_fetching": raw_pending, "text": raw_text},
             "flags": [{"level": f.level, "text": f.detail} for f in flags],
+            "series": series,
+            "rrdf_files": rrdf_files,
         })
 
     # Files that can still upload by themselves. Those of a session held for a check wait for a person, like a
@@ -398,6 +427,14 @@ PAGE = """<!doctype html>
   .counts { display:flex; gap:10px; flex-wrap:wrap; margin-top:10px; }
   .pill { padding:4px 10px; border-radius:6px; font-size:14px; font-weight:600; background:#eef4ff; color:var(--blue); }
   .pill.done { background:#e3f5e8; color:var(--ok); }
+  details.seq { margin-top:10px; }
+  details.seq > summary { cursor:pointer; color:var(--blue); font-weight:600; font-size:15px; padding:8px 0; }
+  .seq-lists { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:8px 24px; }
+  .seq-title { font-size:13px; text-transform:uppercase; letter-spacing:.4px; color:var(--sub); margin:6px 0 2px; }
+  .seq-row { display:flex; justify-content:space-between; gap:12px; padding:6px 0; border-top:1px solid var(--line);
+             font-size:15px; }
+  .seq-row > span:first-child { min-width:0; overflow-wrap:anywhere; }
+  .seq-row > span:last-child { flex-shrink:0; color:var(--sub); } .seq-row > span.ok { color:var(--ok); }
   .keys { display:grid; gap:8px; }
   .key { display:flex; justify-content:space-between; gap:12px; }
   .key .bad { color:var(--bad); font-weight:600; } .key .ok { color:var(--ok); }
@@ -437,6 +474,33 @@ function el(tag, cls, text) {
 function flags(parent, list) {
   for (const f of list) parent.appendChild(el("div", "flag " + f.level, f.text));
 }
+// Sessions whose "Show sequences" is open: the page is redrawn every 5 s, and an open list stays open.
+const openLists = new Set();
+function seqList(title, rows) {
+  const box = el("div");
+  box.appendChild(el("div", "seq-title", title));
+  for (const [name, status, done] of rows) {
+    const row = el("div", "seq-row");
+    row.appendChild(el("span", "", name));
+    row.appendChild(el("span", done ? "ok" : "", status));
+    box.appendChild(row);
+  }
+  return box;
+}
+function sequences(st) {
+  const det = el("details", "seq");
+  det.open = openLists.has(st.id);
+  det.addEventListener("toggle", () => { if (det.open) openLists.add(st.id); else openLists.delete(st.id); });
+  det.appendChild(el("summary", "", "Show sequences"));
+  const lists = el("div", "seq-lists");
+  if (st.series.length) lists.appendChild(seqList("DICOM series", st.series.map(x => [
+    (x.number ? x.number + " " : "") + (x.description || "(no description)"),
+    x.on_grip + "/" + x.total + " on GRIP", x.total > 0 && x.on_grip === x.total])));
+  if (st.rrdf_files.length) lists.appendChild(seqList("RRDF files", st.rrdf_files.map(x => [
+    x.name, x.on_grip ? "On GRIP" : "Not on GRIP yet", x.on_grip])));
+  det.appendChild(lists);
+  return det;
+}
 function render(s) {
   document.getElementById("headline").textContent = s.headline;
   document.getElementById("subline").textContent = s.subline;
@@ -465,6 +529,7 @@ function render(s) {
                           r.text));
     card.appendChild(counts);
     flags(card, st.flags);
+    if (st.series.length || st.rrdf_files.length) card.appendChild(sequences(st));
     studies.appendChild(card);
   }
 

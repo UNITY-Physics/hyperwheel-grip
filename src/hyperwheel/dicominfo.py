@@ -29,6 +29,7 @@ class InstanceInfo:
     acquisition: datetime | None
     series_description: str | None
     image_type: str | None
+    series_number: str | None = None
 
     @property
     def login(self) -> str | None:
@@ -83,4 +84,5 @@ def instance_info(tags: dict[str, Any]) -> InstanceInfo:
         acquisition=acquisition,
         series_description=_text(tags, "SeriesDescription"),
         image_type=_text(tags, "ImageType"),
+        series_number=_text(tags, "SeriesNumber"),
     )

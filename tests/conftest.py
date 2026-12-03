@@ -30,7 +30,7 @@ def make_dicom(study_uid: str, series_uid: str, *, sop_uid: str | None = None, a
                description: str = "T2", patient_id: str | None = PATIENT_ID, patient_name: str = PATIENT_NAME,
                operators: str = "site_a/sandbox", study_date: str = "20261027",
                study_time: str = "132802", image_type: tuple[str, ...] = ("ORIGINAL", "PRIMARY", "T2"),
-               sex: str = "F") -> tuple[str, bytes]:
+               sex: str = "F", series_number: int | None = None) -> tuple[str, bytes]:
     """A small synthetic MR image (implicit VR little endian, like the Swoop's)."""
     sop = sop_uid or generate_uid()
     meta = FileMetaDataset()
@@ -54,6 +54,8 @@ def make_dicom(study_uid: str, series_uid: str, *, sop_uid: str | None = None, a
     ds.OperatorsName = operators
     ds.Modality = "MR"
     ds.SeriesDescription = description
+    if series_number is not None:
+        ds.SeriesNumber = series_number
     ds.Rows = ds.Columns = 16
     ds.SamplesPerPixel = 1
     ds.PhotometricInterpretation = "MONOCHROME2"

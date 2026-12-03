@@ -395,3 +395,44 @@ def test_a_listing_that_is_due_holds_safe_to_switch_off(env, scanner):
     study = env.store.study_by_uid(uid)
     env.store.update_study(study.id, stable_at=env.clock(), raw_checked_at=None)  # a second part finished arriving
     assert not snap(env)["safe_to_switch_off"]
+
+
+
+def test_show_sequences_lists_what_the_pi_recorded_even_after_local_deletion(env, scanner):
+    """DICOM by series (number, description, n/n on GRIP) and RRDF by the sequence part of its name. Not paired."""
+    from conftest import make_dicom
+    from pydicom.uid import generate_uid
+
+    from hyperwheel.organiser import Organiser
+    from hyperwheel.rawpull import RawPuller
+    uid, flair, t2 = generate_uid(), generate_uid(), generate_uid()
+    for series, number, description, acq in ((t2, 7, "T2 AXI Fast", "135907"), (flair, 3, "FLAIR ISO", "134807"),
+                                             (flair, 3, "FLAIR ISO", "134807")):
+        _, data = make_dicom(uid, series, acq=acq, description=description, series_number=number)
+        env.orthanc.receive(data)
+    env.orthanc.stable(uid)
+    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).follow()
+    raw(scanner, FOLDER, "fse_fast_t2_rrdf_20261027_135907.h5")
+    raw(scanner, FOLDER, "T2map_CALIPR_UNITY_v1100_beta1.user_rrdf_20261027_134807.h5")
+    puller = RawPuller(env.store, env.site, scanner.connect, clock=env.clock, free_bytes=lambda p: 10 ** 12)
+    puller.pull_once()
+    puller.pull_once()
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    card = snap(env)["studies"][0]
+    assert card["series"] == [{"number": "3", "description": "FLAIR ISO", "total": 2, "on_grip": 0},
+                              {"number": "7", "description": "T2 AXI Fast", "total": 1, "on_grip": 0}]
+    assert card["rrdf_files"] == [{"name": "T2map_CALIPR_UNITY_v1100_beta1.user", "on_grip": False},
+                                  {"name": "fse_fast_t2", "on_grip": False}]  # in scan order
+
+    env.uploader().run_once()
+    assert not [p for p in env.site.staging_dir.rglob("*") if p.is_file()]  # local copies deleted
+    card = snap(env)["studies"][0]
+    assert [(x["number"], x["on_grip"], x["total"]) for x in card["series"]] == [("3", 2, 2), ("7", 1, 1)]
+    assert all(x["on_grip"] for x in card["rrdf_files"])
+    assert PATIENT_ID not in json.dumps({k: card[k] for k in ("series", "rrdf_files")})
+
+
+def test_show_sequences_stays_open_across_the_refresh_and_is_closed_at_first():
+    script = dashboard.SCRIPT
+    assert 'el("details", "seq")' in script and "det.open = openLists.has(st.id)" in script
+    assert "openLists.add(st.id)" in script and "openLists.delete(st.id)" in script
