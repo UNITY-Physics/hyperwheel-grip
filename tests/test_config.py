@@ -151,3 +151,32 @@ def test_an_old_margin_minutes_setting_is_ignored(tmp_path):
     assert site.rrdf.enabled and site.rrdf.watch_days == 7 and not hasattr(site.rrdf, "margin_minutes")
     with pytest.raises(ConfigError, match="unknown"):
         load_site(write(tmp_path, base + "[rrdf]\nmargin_minuets = 60\n"))  # a real typo is still an error
+
+
+NAMED = ('schema_version = 1\n[projects.a]\nclient_id="site-a-one"\nlogins=["x"]\n'
+         '[projects.b]\nclient_id="site-a-two"\nlogins=["y"]\n[projects.c]\nclient_id="site-a-three"\nlogins=["z"]\n')
+
+
+def test_display_names_come_from_their_own_file_and_never_stop_routing(tmp_path, caplog):
+    path = write(tmp_path, NAMED, "routing.toml")
+    assert load_routing(path, grip=EXAMPLE_GRIP).projects["a"].display_name is None  # no names file
+    (tmp_path / "dataset-names.toml").write_text(
+        '[names]\na = "One"\nb = "one"\nc = "site-a-one"\ngone = "Old"\n')
+    routing = load_routing(path, grip=EXAMPLE_GRIP)
+    a, b, c = (routing.projects[n] for n in "abc")
+    assert (a.display_name, a.short, a.label) == ("One", "One", "One (site-a-one)")
+    assert b.display_name is None and b.label == b.short == "site-a-two"  # "one" is taken (any case)
+    assert c.display_name is None  # another dataset's client ID
+    assert routing.short("gone") == "gone" and routing.label("a") == "One (site-a-one)"
+    assert sum("not used" in r.getMessage() for r in caplog.records) == 2
+
+    (tmp_path / "dataset-names.toml").write_text("[names\n")  # broken: client IDs, a warning, and routing works
+    routing = load_routing(path, grip=EXAMPLE_GRIP)
+    assert [p.display_name for p in routing.projects.values()] == [None, None, None]
+    assert any("can't be read" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("name", ["", " Lead", "x" * 41, "Tab\there", "Bell\x07"])
+def test_a_display_name_is_short_printable_text(name):
+    from hyperwheel.config import Project, display_name_problem
+    assert display_name_problem(name, "a", {"a": Project("a", ("x",), "https://h/api", "https://h/t")})

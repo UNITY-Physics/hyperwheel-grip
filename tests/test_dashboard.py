@@ -225,10 +225,11 @@ def test_session_card_says_id_not_patient_id():
     assert '"ID: " + (st.patient_id' in dashboard.SCRIPT and "Patient ID" not in dashboard.SCRIPT
 
 
-def test_a_long_key_status_wraps_and_the_dataset_name_stays_on_one_line():
+def test_a_long_dataset_name_or_key_status_wraps_on_a_phone():
     page = dashboard.PAGE
-    assert ".key > span:first-child { flex:none; }" in page
-    assert ".key > span:last-child { text-align:right; }" in page
+    assert ".key { display:flex; flex-wrap:wrap;" in page
+    assert ".key > span { min-width:0; overflow-wrap:anywhere; }" in page
+    assert ".study-title { font-weight:600; font-size:19px; overflow-wrap:anywhere; }" in page
 
 
 def test_page_never_inserts_data_as_html():
@@ -373,6 +374,22 @@ def test_a_dataset_is_shown_by_its_client_id(env):
     s = snap(env)
     assert [c["project"] for c in s["studies"]] == ["unity/site-a-sandbox", "unity/site-a-sandbox"]
     assert s["keys"][0]["project"] == "unity/site-a-sandbox"
+
+
+def test_a_named_dataset_shows_its_name_on_sessions_and_both_by_its_key(env):
+    from hyperwheel.config import Routing
+    named = replace(env.routing.projects[PROJECT], client_id="site-a-sandbox", display_name="Sandbox")
+    env.routing = Routing(projects={PROJECT: named})
+    study = env.store.add_study("1.2.10", state="ready", project=PROJECT, raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.10.1")
+    env.store.set_key_status(PROJECT, "rejected")
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    s = snap(env)
+    assert s["studies"][0]["project"] == "Sandbox"
+    assert s["keys"][0]["project"] == "Sandbox (site-a-sandbox)"
+    assert "Uploads for Sandbox (site-a-sandbox) start once a working GRIP key is set" in s["subline"]
+    env.store.add_study("1.2.9", state="receiving", operators_name="site_a/sandbox")  # not routed yet
+    assert [c["project"] for c in snap(env)["studies"]] == ["Sandbox", "Sandbox"]
 
 
 def test_a_session_sent_again_and_still_arriving_keeps_the_scanner_on(env):

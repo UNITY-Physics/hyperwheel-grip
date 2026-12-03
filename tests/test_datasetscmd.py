@@ -25,11 +25,14 @@ NEW_CLIENT = "site-b-study-one"
 class Scripted:
     """Plays a data manager at the keyboard: visible answers, hidden answers, and what was shown."""
 
-    def __init__(self, answers=(), hidden=()):
+    def __init__(self, answers=(), hidden=(), names=()):
         self.answers, self.hidden, self.shown, self.prompts = list(answers), list(hidden), [], []
+        self.names = list(names)  # answers to the display-name question: Enter (the client ID) once they run out
 
     def ask(self, prompt):
         self.prompts.append(prompt)
+        if prompt.startswith("Name to show on the Upload Monitor"):
+            return self.names.pop(0) if self.names else ""
         if not self.answers:
             raise EOFError
         return self.answers.pop(0)

@@ -2,8 +2,10 @@
 
 - ``list``: each dataset, its scanner logins, and whether its key works.
 - ``add``: a new dataset. It asks for the client ID (the dataset's name on this
-  Pi, which GRIP gives with the key), the scanner logins and the secret.
-- ``change``: a dataset's logins, or a new key for it.
+  Pi, which GRIP gives with the key), the scanner logins, an optional name for
+  the Upload Monitor, and the secret.
+- ``change``: a dataset's logins, a new key for it, or the name the Upload
+  Monitor shows for it.
 - ``remove``: takes a dataset and its key off this Pi. Scans from its logins
   are then deleted on the Pi, never uploaded. Files still waiting to upload to
   it are deleted too, but only once the person removing it has confirmed that.
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 import fcntl
 import getpass
+import json
 import os
 import re
 import shutil
@@ -44,7 +47,8 @@ from pathlib import Path
 
 import requests
 
-from .config import CLIENT_ID, ConfigError, Project, Routing, SiteConfig, load_routing
+from .config import (CLIENT_ID, ConfigError, Project, Routing, SiteConfig, display_name_problem, load_routing,
+                     name_clash, names_path, read_names)
 from .grip.errors import GripError, KeyRejected
 from .grip.http import TokenManager
 from .ids import is_login, is_project_name, is_uid, login_from_operators_name
@@ -203,8 +207,25 @@ class Datasets:
                            if (entry.get("api_base_url"), entry.get("token_url")) != grip
                            or k not in ("api_base_url", "token_url")}
                     for name, entry in projects.items()}
-        text = render_routing_toml(projects)
-        tmp = self.routing_path.with_name(f".{self.routing_path.name}.new")
+        self._replace(self.routing_path, render_routing_toml(projects),
+                      lambda tmp: load_routing(tmp, test_mode=self.site.test_mode, grip=self.site.grip),
+                      check_only=check_only)
+
+    def _write_name(self, name: str, display: str | None) -> None:
+        """Set (or with None, clear) dataset ``name``'s display name in the names file, in one step."""
+        names = read_names(self.routing_path)
+        if display is None:
+            names.pop(name, None)
+        else:
+            names[name] = display
+        text = "# Names the Upload Monitor shows for this Pi's GRIP datasets. Set with: hyperwheel datasets change\n"
+        text += "[names]\n" + "".join(f"{json.dumps(k, ensure_ascii=False)} = {json.dumps(v, ensure_ascii=False)}\n"
+                                     for k, v in sorted(names.items()))
+        self._replace(names_path(self.routing_path), text, lambda tmp: tomllib.loads(tmp.read_text()))
+
+    def _replace(self, path: Path, text: str, check: Callable[[Path], object], *, check_only: bool = False) -> None:
+        """Replace a settings file: written beside it, checked, then swapped in one step, flushed to disk."""
+        tmp = path.with_name(f".{path.name}.new")
         tmp.unlink(missing_ok=True)
         try:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
@@ -213,17 +234,17 @@ class Datasets:
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o644)
-            load_routing(tmp, test_mode=self.site.test_mode, grip=self.site.grip)
+            check(tmp)
             if check_only:
                 tmp.unlink()
                 return
-            os.replace(tmp, self.routing_path)
-            folder = os.open(self.routing_path.parent, os.O_RDONLY)
+            os.replace(tmp, path)
+            folder = os.open(path.parent, os.O_RDONLY)
             try:
                 os.fsync(folder)
             finally:
                 os.close(folder)
-        except (ConfigError, OSError) as e:
+        except (ConfigError, OSError, ValueError) as e:
             tmp.unlink(missing_ok=True)
             why = e.strerror if isinstance(e, OSError) and e.strerror else \
                 str(e).replace(f"{tmp} ", "").replace(str(tmp), "the new settings")
@@ -301,7 +322,7 @@ class Datasets:
                     continue
                 status = store.key_status(name) if store is not None else None
                 text = "not checked yet" if status is None else STATUS_TEXT.get(status[0], status[0])
-                if creds.client_id != project.label:
+                if creds.client_id != (project.client_id or project.name):
                     text += f" ({_ending(creds.client_id)})"
                 out[name] = text
         finally:
@@ -322,7 +343,7 @@ class Datasets:
             if not answer:
                 raise Cancelled()
             for project in routing.projects.values():
-                if answer == project.label:
+                if answer in (project.label, project.short):
                     return project
             if answer.isdigit() and 1 <= int(answer) <= len(names):
                 return routing.projects[names[int(answer) - 1]]
@@ -341,6 +362,23 @@ class Datasets:
                 return value
             self.c.say("  That doesn't look like a client ID (it has a space or an unusual character, or is too "
                        "long). Paste only the client ID.")
+        raise Cancelled()
+
+    def _ask_display_name(self, routing: Routing, name: str, client_id: str) -> str | None:
+        """The name the Upload Monitor shows for the dataset, or None to show its client ID."""
+        for _ in range(3):
+            value = self.c.ask(f"Name to show on the Upload Monitor, such as the study's name. Press Enter to show "
+                               f"the client ID ({client_id}): ").strip()
+            if not value or value == client_id:
+                problem = name_clash(client_id, name, routing.projects)
+                if problem is None:
+                    return None
+                self.c.say(f"  {problem[0].upper()}{problem[1:]}. Type a name for this one.")
+                continue
+            problem = display_name_problem(value, name, routing.projects)
+            if problem is None:
+                return value
+            self.c.say(f"  That name can't be used: {problem}.")
         raise Cancelled()
 
     def _ask_secret(self) -> str:
@@ -427,10 +465,11 @@ class Datasets:
                    "scans go to it.")
         client_id = self._ask_client_id()
         owner = self._client_ids(routing).get(client_id)
-        if owner is not None or client_id in {p.label for p in routing.projects.values()}:
+        if owner is not None or client_id in {p.client_id or p.name for p in routing.projects.values()}:
             raise Stop(f"{client_id} is already a dataset on this Pi. To change its logins or key, type: "
                        "hyperwheel datasets change")
         logins = self._ask_logins(routing)
+        display = self._ask_display_name(routing, safe_name(client_id, self._names_in_use(routing)), client_id)
         creds = Credentials(client_id, self._ask_secret())
         name = safe_name(client_id, self._names_in_use(routing))
         project = Project(name, tuple(logins), self.site.grip.api_base_url, self.site.grip.token_url,
@@ -450,8 +489,10 @@ class Datasets:
             except Stop:
                 self.keys.path(name).unlink(missing_ok=True)
                 raise
+            named = self._name_saved(name, display)  # written even with no name: one left by a removed dataset goes
             code = self._restarted()  # saved and restarted with nothing able to come between
-        self.c.say(f"Added {client_id}, for scans from {', '.join(logins)}.")
+        added = Project(name, tuple(logins), "", "", client_id=client_id, display_name=display if named else None)
+        self.c.say(f"Added {added.label}, for scans from {', '.join(logins)}.")
         self.c.say("In a minute, check its key shows as working with: hyperwheel datasets list")
         return code
 
@@ -463,11 +504,14 @@ class Datasets:
         self.c.say(f"Dataset: {project.label}. Scanner logins now: {', '.join(project.logins)}")
         self.c.say("  1. Change its scanner logins")
         self.c.say("  2. Replace its key")
-        answer = self.c.ask("Type 1 or 2 (or press Enter to stop): ").strip()
+        self.c.say(f"  3. Change the name the Upload Monitor shows (now {project.short})")
+        answer = self.c.ask("Type 1, 2 or 3 (or press Enter to stop): ").strip()
         if answer == "1":
             return self._change_logins(routing, project)
         if answer == "2":
             return self._replace_key(project)
+        if answer == "3":
+            return self._change_name(routing, project)
         raise Cancelled()
 
     def _change_logins(self, routing: Routing, project: Project) -> int:
@@ -496,6 +540,33 @@ class Datasets:
                    "with the dataset they went to."
                    + (f" New scans from {', '.join(dropped)} are deleted on this Pi, not uploaded." if dropped else ""))
         return code
+
+    def _name_saved(self, name: str, display: str | None) -> bool:
+        """Save a display name. A failure only means the client ID is shown, so it's said, not raised."""
+        try:
+            self._write_name(name, display)
+            return True
+        except Stop:
+            self.c.say("The name couldn't be saved, so the Upload Monitor shows the client ID. To try again, type: "
+                       "hyperwheel datasets change")
+            return False
+
+    def _change_name(self, routing: Routing, project: Project) -> int:
+        ident = project.client_id or project.name
+        display = self._ask_display_name(routing, project.name, ident)
+        with _uninterrupted():
+            fresh = self.routing()
+            if project.name not in fresh.projects:
+                raise Stop(f"{project.label} was changed meanwhile. Nothing was saved. Try again.")
+            clash = name_clash(display or ident, project.name, fresh.projects)
+            if clash:
+                raise Stop(f"That name can't be used: {clash}. Nothing was saved.")
+            self._write_name(project.name, display)
+            self.restart_dashboard()  # the Upload Monitor reads the names when it starts
+        renamed = Project(project.name, (), "", "", client_id=project.client_id, display_name=display)
+        self.c.say(f"The Upload Monitor now shows {renamed.short} for this dataset. Messages about its key show "
+                   f"{renamed.label}.")
+        return 0
 
     def _replace_key(self, project: Project) -> int:
         self.c.say(f"Replace the key for {project.label}. You need its client ID and secret from GRIP.")
@@ -577,7 +648,7 @@ class Datasets:
         self.c.say(f"Removing {label} deletes its GRIP key from this Pi. Scans from {logins} will then be deleted "
                    "on this Pi, not uploaded, and RRDF of its sessions not fetched yet stays on the scanner. "
                    "What's already on GRIP stays there.")
-        if self.c.ask(f"To remove it, type its name ({label}): ").strip() != label:
+        if self.c.ask(f"To remove it, type its name ({project.short}): ").strip() not in (project.short, label):
             raise Cancelled()
         # Only a session on its way up with all its files on GRIP is cleared without asking. Any other may have
         # images in Orthanc that were never staged (held, or back to receiving).
