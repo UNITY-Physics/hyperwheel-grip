@@ -562,7 +562,7 @@ it, since an update never changes a Pi's list.
 /opt/hyperwheel/releases/<version>/   each release, read-only, root-owned
 /opt/hyperwheel/current -> releases/<version>
 /opt/hyperwheel/previous -> releases/<version>
-/etc/hyperwheel/                      site.toml, routing.toml, keys/, Orthanc and scanner logins,
+/etc/hyperwheel/                      site.toml, routing.toml, dataset-names.toml, keys/, Orthanc and scanner logins,
                                       hotspot password, update settings: never touched by an update
 /etc/hyperwheel/release_allowed_signers   who may sign releases (from the image, or the first
                                       install's --signers); never replaced by an update
