@@ -57,7 +57,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from .installer import Layout, _atomic_link
+from .installer import Layout, _atomic_link, sync_folder
 from .release import (CHANNELS, CHANNEL_FILE, CHANNEL_SIGNATURE, MANIFEST, RETIRED_CHANNELS, Channel, ReleaseError,
                       sha256_file, verify_channel, verify_release, version_key)
 
@@ -162,9 +162,9 @@ def download(url: str, dest: Path, max_bytes: int) -> None:
     os.replace(tmp, dest)
 
 
-def run_logged(cmd: Sequence[str]) -> int:
-    """Run an install.sh; its lines go to the updater's log (they hold file names and versions only)."""
-    proc = subprocess.run(list(cmd), capture_output=True, text=True)
+def run_logged(cmd: Sequence[str], **kw) -> int:
+    """Run an install.sh, apt or dpkg; its lines go to the updater's log (they hold file names and versions only)."""
+    proc = subprocess.run(list(cmd), capture_output=True, text=True, **kw)
     for line in (proc.stdout + proc.stderr).splitlines():
         if line.strip():
             log.info("  %s", line.strip())
@@ -192,15 +192,10 @@ def install_os_packages(debs: Sequence[str]) -> int:
     from .installer import apt_with_no_sources
     env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
     # A power cut during an earlier apt run leaves dpkg "interrupted", and apt then refuses everything.
-    subprocess.run(["dpkg", "--configure", "-a"], capture_output=True, env=env)
+    run_logged(["dpkg", "--configure", "-a"], env=env)
     with tempfile.TemporaryDirectory(prefix="hyperwheel-apt.") as scratch:
-        proc = subprocess.run(["apt-get", "install", "-y", "-q", "--no-install-recommends",
-                               *apt_with_no_sources(Path(scratch)), *debs], capture_output=True, text=True,
-                              env=env)
-    for line in (proc.stdout + proc.stderr).splitlines():
-        if line.strip():
-            log.info("  %s", line.strip())
-    return proc.returncode
+        return run_logged(["apt-get", "install", "-y", "-q", "--no-install-recommends",
+                           *apt_with_no_sources(Path(scratch)), *debs], env=env)
 
 
 def reboot_pi() -> None:
@@ -533,6 +528,8 @@ class Updater:
             _atomic_link(self.paths.layout.previous, f"releases/{previous}")
         else:
             self.paths.layout.previous.unlink(missing_ok=True)
+        # On disk before the prune removes a release: a power cut mustn't leave previous pointing at a deleted one.
+        sync_folder(self.paths.layout.previous.parent)
         self._clear_pending()
         self._prune_releases()
         self._prune_downloads(keep=None)
@@ -610,8 +607,9 @@ class Updater:
     def _prune_releases(self) -> None:
         keep = {Path(os.readlink(p)).name for p in (self.paths.layout.current, self.paths.layout.previous)
                 if p.is_symlink()}
-        # A ".<version>.partial" left by a cut-short copy isn't a release: skipped, not sorted.
-        releases = [f for f in self.paths.layout.releases.iterdir() if not f.name.startswith(".")]
+        # A ".<version>.partial" left by a cut-short copy, or anything else not named as a version, isn't a release:
+        # left alone (sorting it would crash the check after an install).
+        releases = [f for f in self.paths.layout.releases.iterdir() if _is_version(f.name)]
         for folder in sorted(releases, key=lambda f: version_key(f.name)):
             if folder.is_dir() and folder.name not in keep:
                 shutil.rmtree(folder)
@@ -716,6 +714,14 @@ def set_channel(site_toml: Path, channel: str) -> str:
     return (f"This Pi now takes releases from the {channel} channel (it was on {before}), from the next update "
             "check. A channel that names an older release than this Pi's leaves it on its version until the "
             "channel names a newer one.")
+
+
+def _is_version(name: str) -> bool:
+    try:
+        version_key(name)
+    except ReleaseError:
+        return False
+    return True
 
 
 def _write(path: Path, text: str) -> None:

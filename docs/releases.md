@@ -687,9 +687,20 @@ worked), and removes it once the verdict is in. If it's still there at the
 next check (20 minutes after boot), the checks were cut short. On the new
 release, once the Pi is idle, the health and key checks run again, and it is
 rolled back if they fail. That check is done by the updater that's current
-then: the new release's own. So it protects installs made by a release with
-this code onward, and a release whose updater can't run at all isn't caught
-by it. Nothing else happens before that, OS updates included. Back on the old
+then: the new release's own. Nothing else happens before that, OS updates
+included.
+
+**A release too damaged to run its update check** (a power cut during a
+switch before 0.1.26 made switches durable, a failing card). The timer
+doesn't run the release's own command: it runs
+`/etc/systemd/system/hyperwheel-update-check.sh`, written by the installer
+and kept outside the releases. It first checks that the current release's
+Python can import its updater (an emptied file would run and do nothing, so
+"it ran" isn't enough). If it can't, at two checks in a row (about 6 hours
+apart), the script logs an ALERT, records the current version as failed (so
+it isn't tried again), runs the previous release's own `install.sh`, and then
+that release's update check. A held Pi, or one with no working previous
+release, only logs the ALERT. Back on the old
 release after a rollback, the new version is recorded as failed. Never
 switched, the install is tried again. Before any `apt-get install`, the
 installer and the OS updates run `dpkg --configure -a`, so an apt run cut

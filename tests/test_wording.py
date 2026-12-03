@@ -17,6 +17,7 @@ NOT_FOR_PEOPLE = (
     re.compile(r"^default-src "),  # Content-Security-Policy
     re.compile(r"^\s*<!doctype html>", re.I),  # the page, with its style
     re.compile(r'^\s*"use strict";'),  # the page's script
+    re.compile(r"^#!/bin/sh\n"),  # a shell script: its own messages are checked in test_updater
     re.compile(r"^\s*(CREATE|ALTER) TABLE ", re.M),  # the state database's schema
     re.compile(r"^;$"),  # splitting that schema into statements
     re.compile(r"^\[connection\]\n"),  # NetworkManager connection files

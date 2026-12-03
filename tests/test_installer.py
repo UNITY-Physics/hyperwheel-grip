@@ -194,8 +194,10 @@ def test_update_checks_are_switched_on_and_the_release_signers_kept_for_the_upda
     root, fake = pi
     installer(make_release(tmp_path, key), signers, pi).install()
     units = root / "etc/systemd/system"
-    assert "ExecStart=/opt/hyperwheel/current/venv/bin/hyperwheel update check" in \
+    assert "ExecStart=/bin/sh /etc/systemd/system/hyperwheel-update-check.sh" in \
         (units / "hyperwheel-update.service").read_text()
+    script = (units / "hyperwheel-update-check.sh").read_text()
+    assert "--service-user hyperwheel" in script and "@USER@" not in script
     assert "OnUnitInactiveSec=6h" in (units / "hyperwheel-update.timer").read_text()
     services = ["hyperwheel-update.timer", "hyperwheel-connect.service", "hyperwheel-viewer.service"]
     assert ["systemctl", "enable", *services] in fake.commands
