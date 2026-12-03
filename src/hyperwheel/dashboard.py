@@ -57,12 +57,13 @@ def _on_grip(files: list) -> int:
     return sum(f.state in ("confirmed", "deleted") for f in files)
 
 
-def _strip(state: str, dicom: list, rrdf: list, raw_waiting: int, raw_pending: bool, *, scanner_down: bool,
-           offline: bool, key_blocked: bool) -> dict | None:
+def _strip(state: str, dicom: list, rrdf: list, raw_waiting: int, raw_pending: bool, *, receiving_ok: bool,
+           fetching_ok: bool, offline: bool, key_blocked: bool) -> dict | None:
     """Where a session's files are: on the scanner, on the Pi, on GRIP. None once everything is on GRIP.
 
-    "in" and "out" say whether files are moving now (scanner to Pi, Pi to GRIP), "held" that files on the Pi wait
-    for a person (refused by GRIP, held for a check, or no working key). DICOM starts on the Pi: the Pi can't
+    "in" and "out" say whether files are moving now (scanner to Pi, Pi to GRIP), "in_held" that files wait on the
+    scanner because it can't be read, "held" that files on the Pi wait for a person (refused by GRIP, held for a
+    check, or no working key). DICOM starts on the Pi: the Pi can't
     count what the scanner hasn't sent. RRDF counts every file in the scanner folder from the first listing, so
     its total never counts up. A count of None isn't known yet, and an RRDF row of None means no RRDF."""
     arriving = state in ("receiving", "stable", "checking")
@@ -77,11 +78,12 @@ def _strip(state: str, dicom: list, rrdf: list, raw_waiting: int, raw_pending: b
         stopped = bool(files) and (held or key_blocked or any(f.state == "refused" for f in files))
         return {"pi": len(files), "out": moving, "held": stopped}
 
-    dicom_row = {"in": arriving, **out(on_pi["dicom"]), "grip": _on_grip(dicom)}
+    dicom_row = {"in": arriving and receiving_ok, "in_held": arriving and not receiving_ok, **out(on_pi["dicom"]),
+                 "grip": _on_grip(dicom)}
     if arriving and not dicom:
         dicom_row["pi"] = None  # images arrive in Orthanc first and are counted once the session is complete
-    rrdf_row = {"scanner": raw_waiting, "in": raw_pending and not scanner_down, **out(on_pi["rrdf"]),
-                "grip": _on_grip(rrdf)}
+    rrdf_row = {"scanner": raw_waiting, "in": raw_pending and fetching_ok, "in_held": raw_pending and not fetching_ok,
+                **out(on_pi["rrdf"]), "grip": _on_grip(rrdf)}
     if (arriving or raw_pending) and not raw_waiting and not rrdf:
         rrdf_row["scanner"] = None  # its folder isn't listed yet
     elif not (raw_pending or raw_waiting or rrdf):
@@ -102,6 +104,34 @@ def strip_text(strip: dict | None) -> str:
     if r is None:
         return text + " No RRDF."
     return text + f" RRDF {n(r['scanner'])} on the scanner, {r['pi']} on the Pi, {r['grip']} on GRIP."
+
+
+def _transfer(cards: list[dict]) -> dict | None:
+    """The Pi's one transfer view: where the files of the sessions still in progress are, Scanner -> Pi -> GRIP.
+    With nothing in progress, the newest session as finished, until the next one starts. None with no sessions."""
+    moving = [c["strip"] for c in cards if c["strip"]]
+    if not moving:
+        if not cards:
+            return None
+        newest = cards[0]
+        dicom = sum(x["on_grip"] for x in newest["series"])
+        return {"scanner": {"dicom": None, "rrdf": 0}, "pi": {"dicom": 0, "rrdf": 0},
+                "grip": {"dicom": dicom, "rrdf": len(newest["rrdf_files"])}, "in": False, "out": False,
+                "in_held": False, "out_held": False, "done": True}
+
+    def total(rows: list, key: str) -> int | None:
+        values = [row[key] for row in rows]
+        return None if None in values and not any(values) else sum(v or 0 for v in values)
+
+    dicoms, rrdfs = [s["dicom"] for s in moving], [s["rrdf"] for s in moving if s["rrdf"]]
+    rows = dicoms + rrdfs
+    out = any(row["out"] for row in rows)
+    return {"scanner": {"dicom": None, "rrdf": total(rrdfs, "scanner") if rrdfs else 0},
+            "pi": {"dicom": total(dicoms, "pi"), "rrdf": total(rrdfs, "pi") if rrdfs else 0},
+            "grip": {"dicom": total(dicoms, "grip"), "rrdf": total(rrdfs, "grip") if rrdfs else 0},
+            "in": any(row["in"] for row in rows), "out": out,
+            "in_held": not any(row["in"] for row in rows) and any(row["in_held"] for row in rows),
+            "out_held": not out and any(row["held"] for row in rows), "done": False}
 
 
 _RRDF_NAME = re.compile(r"^(.*)_rrdf_(\d{8}_\d{6})\.h5$")
@@ -178,6 +208,8 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
     scanner_down = running and links.scanner_down(now)
     # Uploads can't move now: the service isn't running, there's no internet, or the clock isn't set.
     offline = not running or scanner_down or links.internet_down(now) or clock_synced is False
+    receiving_ok = running and not scanner_down
+    fetching_ok = receiving_ok and not any(f.code == "RAW_LOGIN_REFUSED" for f in store.open_flags())
     cards, receiving, fetching = [], resent, False
     stuck = False  # something of a shown session isn't on GRIP and isn't waiting to upload (refused, or held)
     for s in sorted(studies, key=lambda s: (s.study_date or "", s.study_time or ""), reverse=True):
@@ -202,8 +234,8 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             stuck = True
         flags = store.open_flags(study_id=s.id)
         key = store.key_status(s.project) if s.project else None
-        strip = _strip(s.state, dicom, rrdf, raw_waiting, raw_pending, scanner_down=scanner_down, offline=offline,
-                       key_blocked=bool(key and key[0] in _KEY_BLOCKED))
+        strip = _strip(s.state, dicom, rrdf, raw_waiting, raw_pending, receiving_ok=receiving_ok,
+                       fetching_ok=fetching_ok, offline=offline, key_blocked=bool(key and key[0] in _KEY_BLOCKED))
         series, rrdf_files = _sequences(dicom, rrdf)
         cards.append({
             "id": s.id,
@@ -307,6 +339,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         "attention": attention,
         "general": general,
         "studies": cards,
+        "transfer": _transfer(cards),
         "keys": keys,
         "free_gb": round(free_gb, 1) if free_gb is not None else None,
         "upload_mb_s": speed.average_mb_s(store),
@@ -461,22 +494,24 @@ PAGE = """<!doctype html>
   .study-head { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:baseline; }
   .study-title { font-weight:600; font-size:19px; }
   .meta { color:var(--sub); font-size:15px; }
-  .strip { display:grid; grid-template-columns:auto minmax(2.2em, auto) minmax(28px, 1fr) minmax(2.2em, auto)
-           minmax(28px, 1fr) minmax(2.2em, auto); align-items:center; gap:6px 8px; margin-top:12px;
-           max-width:560px; font-size:16px; }
-  .strip .h { font-size:13px; color:var(--sub); text-align:center; }
-  .strip .k { font-size:14px; font-weight:600; color:var(--sub); padding-right:4px; }
-  .strip .n { text-align:center; font-weight:600; font-variant-numeric:tabular-nums; }
-  .strip .n.zero { color:#aeaeb2; } .strip .n.held { color:var(--warn); }
-  .strip .none { grid-column:span 5; color:var(--sub); font-size:15px; }
-  .arrow { position:relative; height:2px; background:var(--line); }
-  .arrow::after { content:""; position:absolute; right:-2px; top:-5px; border:6px solid transparent;
-                  border-left:8px solid var(--line); border-right:0; }
-  .arrow.moving { background:#b3d1f0; } .arrow.moving::after { border-left-color:#b3d1f0; }
-  .dot { position:absolute; top:-4px; left:0; width:10px; height:10px; border-radius:50%; background:var(--blue);
-         animation:travel 1.6s linear infinite; }
-  @keyframes travel { from { left:0; } to { left:calc(100% - 10px); } }
-  @media (prefers-reduced-motion: reduce) { .dot { animation:none; left:calc(50% - 5px); } }
+  .transfer { margin-top:16px; max-width:440px; }
+  .transfer svg { display:block; width:100%; }
+  .transfer .leg { stroke:#d3d1c7; stroke-width:2; fill:none; }
+  .transfer .leg.held { stroke:#ef9f27; }
+  .transfer .flow { stroke:#378add; stroke-width:2.5; fill:none; stroke-linecap:round; stroke-dasharray:0 12;
+                    opacity:0; }
+  .transfer .flow.on { opacity:1; animation:flow .8s linear infinite; }
+  @keyframes flow { to { stroke-dashoffset:-12; } }
+  @media (prefers-reduced-motion: reduce) { .transfer .flow.on { animation:none; } }
+  .transfer .ic { fill:none; stroke:#5f5e5a; stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round; }
+  .transfer .tick { stroke:#3b6d11; stroke-width:2.2; }
+  .tname { color:var(--sub); font-size:13px; }
+  .tcounts { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); text-align:center; font-size:14px;
+             line-height:1.6; font-variant-numeric:tabular-nums; }
+  .tbar { margin-top:12px; height:6px; border-radius:3px; background:var(--line); overflow:hidden; }
+  .tbar > div { height:100%; width:0; background:#378add; border-radius:3px; transition:width .4s; }
+  .tbar > div.done { background:#639922; }
+  .tsum { margin-top:6px; font-size:13px; color:var(--sub); }
   details.seq { margin-top:10px; }
   details.seq > summary { cursor:pointer; color:var(--blue); font-weight:600; font-size:15px; padding:8px 0; }
   .seq-lists { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:8px 24px; }
@@ -498,6 +533,29 @@ PAGE = """<!doctype html>
     <h1 id="headline">Loading…</h1>
     <p class="sub" id="subline"></p>
     <div id="safe" class="safe" hidden></div>
+    <div id="transfer" class="transfer" hidden>
+      <svg viewBox="0 0 400 72" aria-hidden="true">
+        <line id="leg-in" class="leg" x1="95" y1="38" x2="172" y2="38"/>
+        <line id="leg-out" class="leg" x1="228" y1="38" x2="299" y2="38"/>
+        <line id="flow-in" class="flow" x1="95" y1="38" x2="172" y2="38"/>
+        <line id="flow-out" class="flow" x1="228" y1="38" x2="299" y2="38"/>
+        <g class="ic" transform="translate(3 0)"><rect x="44" y="12" width="40" height="6" rx="3"/><rect x="44" y="34" width="40" height="6" rx="3"/>
+          <path d="M48 18v16"/><path d="M58 34a6 6 0 0 1 12 0"/><rect x="50" y="44" width="28" height="18" rx="5"/>
+          <circle cx="54" cy="66" r="2"/><circle cx="74" cy="66" r="2"/></g>
+        <g class="ic"><rect x="180" y="26" width="40" height="26" rx="4"/><path d="M212 31h5M212 37h5M212 43h5"/>
+          <circle cx="187" cy="46" r="2" fill="#97c459" stroke="none"/></g>
+        <g class="ic" transform="translate(-9 0)"><path d="M322 52h40a10 10 0 0 0 0-20 14 14 0 0 0-27-4 10 10 0 0 0-13 24z"/>
+          <path id="t-arrow" d="M342 46v-12m-5 5l5-5 5 5"/>
+          <path id="t-tick" class="tick" d="M335 41l5 5 10-10" opacity="0"/></g>
+      </svg>
+      <div class="tcounts">
+        <div><div class="tname">Scanner</div><div>&nbsp;</div><div id="t-sr"></div></div>
+        <div><div class="tname">Pi</div><div id="t-pd"></div><div id="t-pr"></div></div>
+        <div><div class="tname">GRIP</div><div id="t-gd"></div><div id="t-gr"></div></div>
+      </div>
+      <div class="tbar"><div id="t-bar"></div></div>
+      <div class="tsum" id="t-sum"></div>
+    </div>
     <div id="general"></div>
   </section>
   <h2>Sessions</h2>
@@ -524,42 +582,34 @@ function el(tag, cls, text) {
 function flags(parent, list) {
   for (const f of list) parent.appendChild(el("div", "flag " + f.level, f.text));
 }
-// Every dot keeps time with one clock, so a strip redrawn by the refresh carries on where it was.
-const TRAVEL_MS = 1600;
-function arrow(moving) {
-  const a = el("span", "arrow" + (moving ? " moving" : ""));
-  if (moving) {
-    const dot = el("span", "dot");
-    dot.style.animationDelay = -(performance.now() % TRAVEL_MS) + "ms";
-    a.appendChild(dot);
-  }
-  return a;
+// The one transfer view: built once in the page, so the refresh changes only numbers and classes and a moving
+// line never starts over.
+function counted(n, kind) {
+  return (n === null ? "\u2026" : n) + " " + kind;
 }
-function count(n, held) {
-  return el("span", "n" + (n === 0 ? " zero" : "") + (held ? " held" : ""), n === null ? "\u2026" : String(n));
-}
-function where(n, place) {
-  return n === null ? "not counted yet" : n + " " + place;
-}
-// Scanner -> Pi -> GRIP, with the number of files at each stage, while a session is still moving.
-function strip(x) {
-  const g = el("div", "strip");
-  for (const h of ["", "Scanner", "", "Pi", "", "GRIP"]) g.appendChild(el("span", "h", h));
-  const d = x.dicom, r = x.rrdf;
-  g.append(el("span", "k", "DICOM"), el("span", "n"), arrow(d.in), count(d.pi, d.held), arrow(d.out),
-           count(d.grip));
-  const said = ["DICOM: " + where(d.pi, "on the Pi") + ", " + d.grip + " on GRIP"];
-  if (r) {
-    g.append(el("span", "k", "RRDF"), count(r.scanner), arrow(r.in), count(r.pi, r.held), arrow(r.out),
-             count(r.grip));
-    said.push("RRDF: " + where(r.scanner, "on the scanner") + ", " + r.pi + " on the Pi, " + r.grip + " on GRIP");
-  } else {
-    g.append(el("span", "k", "RRDF"), el("span", "none", "No RRDF"));
-    said.push("No RRDF");
-  }
-  g.setAttribute("role", "img");
-  g.setAttribute("aria-label", said.join(". ") + ".");
-  return g;
+function transfer(t) {
+  const box = document.getElementById("transfer");
+  box.hidden = !t;
+  if (!t) return;
+  const set = (id, text) => { document.getElementById(id).textContent = text; };
+  set("t-sr", counted(t.scanner.rrdf, "RRDF"));
+  set("t-pd", counted(t.pi.dicom, "DICOM"));
+  set("t-pr", counted(t.pi.rrdf, "RRDF"));
+  set("t-gd", counted(t.grip.dicom, "DICOM"));
+  set("t-gr", counted(t.grip.rrdf, "RRDF"));
+  document.getElementById("flow-in").classList.toggle("on", t.in);
+  document.getElementById("flow-out").classList.toggle("on", t.out);
+  document.getElementById("leg-in").classList.toggle("held", t.in_held);
+  document.getElementById("leg-out").classList.toggle("held", t.out_held);
+  const total = (t.scanner.rrdf || 0) + (t.pi.dicom || 0) + (t.pi.rrdf || 0) + (t.grip.dicom || 0) +
+                (t.grip.rrdf || 0);
+  const onGrip = (t.grip.dicom || 0) + (t.grip.rrdf || 0);
+  const bar = document.getElementById("t-bar");
+  bar.style.width = (total ? onGrip / total * 100 : 0) + "%";
+  bar.classList.toggle("done", t.done);
+  document.getElementById("t-arrow").setAttribute("opacity", t.done ? "0" : "1");
+  document.getElementById("t-tick").setAttribute("opacity", t.done ? "1" : "0");
+  set("t-sum", onGrip + " of " + total + " files on GRIP");
 }
 // Sessions whose "Show sequences" is open: the page is redrawn every 5 s, and an open list stays open.
 const openLists = new Set();
@@ -598,6 +648,7 @@ function render(s) {
   const general = document.getElementById("general");
   general.replaceChildren();
   flags(general, s.general);
+  transfer(s.transfer);
 
   const studies = document.getElementById("studies");
   studies.replaceChildren();
@@ -609,7 +660,6 @@ function render(s) {
     head.appendChild(el("span", "meta", st.state));
     card.appendChild(head);
     card.appendChild(el("div", "meta", "ID: " + (st.patient_id.trim() ? st.patient_id : "(blank)")));
-    if (st.strip) card.appendChild(strip(st.strip));
     flags(card, st.flags);
     if (st.series.length || st.rrdf_files.length) card.appendChild(sequences(st));
     studies.appendChild(card);

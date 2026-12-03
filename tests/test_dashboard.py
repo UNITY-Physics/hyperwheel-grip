@@ -58,8 +58,12 @@ def test_states_an_operator_sees(env, scanner):
     card = s["studies"][0]
     assert card["session"] == "2026-10-27 13:28" and card["project"] == PROJECT
     assert card["patient_id"] == PATIENT_ID
-    assert card["strip"] == {"dicom": {"in": False, "pi": 11, "out": True, "held": False, "grip": 0},
-                             "rrdf": {"scanner": None, "in": True, "pi": 0, "out": False, "held": False, "grip": 0}}
+    assert card["strip"] == {
+        "dicom": {"in": False, "in_held": False, "pi": 11, "out": True, "held": False, "grip": 0},
+        "rrdf": {"scanner": None, "in": True, "in_held": False, "pi": 0, "out": False, "held": False, "grip": 0}}
+    assert s["transfer"] == {"scanner": {"dicom": None, "rrdf": None}, "pi": {"dicom": 11, "rrdf": 0},
+                             "grip": {"dicom": 0, "rrdf": 0}, "in": True, "out": True, "in_held": False,
+                             "out_held": False, "done": False}
 
     svc.local_round(env.store, organiser, puller)
     svc.local_round(env.store, organiser, puller)
@@ -70,13 +74,17 @@ def test_states_an_operator_sees(env, scanner):
     s = snap(env)
     assert s["headline"] == "Everything is on GRIP"
     card = s["studies"][0]
-    assert card["strip"] is None and card["state"] == "On GRIP"  # the strip goes once everything is on GRIP
+    assert card["strip"] is None and card["state"] == "On GRIP"
+    # Finished: the newest session's files, all on GRIP, until the next session starts.
+    assert s["transfer"]["done"] and s["transfer"]["grip"] == {"dicom": 11, "rrdf": 9}
+    assert s["transfer"]["pi"] == {"dicom": 0, "rrdf": 0} and not (s["transfer"]["in"] or s["transfer"]["out"])
     assert sum(x["on_grip"] for x in card["series"]) == 11 and len(card["rrdf_files"]) == 9
     assert s["keys"] == [{"project": PROJECT, "status": "Working", "ok": True}]
     assert env.store.study_by_uid(uid).state == "uploaded"
 
 
 def test_counts_say_receiving_until_they_mean_something(env):
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
     study = env.store.add_study("1.2.3", state="receiving", project=None, operators_name="site_a/sandbox")
     card = snap(env)["studies"][0]
     assert card["strip"]["dicom"]["pi"] is None and card["strip"]["dicom"]["in"]  # not counted until complete
@@ -129,8 +137,8 @@ def test_files_waiting_for_a_key_say_so_not_uploading(env):
 def test_a_study_with_no_raw_data_says_so(env):
     study = env.store.add_study("1.2.4", state="ready", project=PROJECT, raw_checked_at=env.clock())
     env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.4.1")
-    assert snap(env)["studies"][0]["strip"]["rrdf"] is None
-    assert 'el("span", "none", "No RRDF")' in dashboard.SCRIPT
+    s = snap(env)
+    assert s["studies"][0]["strip"]["rrdf"] is None and s["transfer"]["pi"] == {"dicom": 1, "rrdf": 0}
 
 
 def test_connect_state_is_shown(env):
@@ -454,7 +462,7 @@ def test_an_odd_series_number_never_breaks_the_page(env):
     assert [x["number"] for x in snap(env)["studies"][0]["series"]] == ["4", "\u00b2", ""]
 
 
-def test_the_strip_moves_only_where_files_move_and_shows_where_they_are_held(env):
+def test_the_transfer_view_moves_only_where_files_move_and_turns_amber_where_they_are_held(env):
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     study = env.store.add_study("1.2.9", state="uploading", project=PROJECT, study_date="20261027",
                                 study_time="132802", stable_at=env.clock(), raw_checked_at=env.clock())
@@ -462,27 +470,39 @@ def test_the_strip_moves_only_where_files_move_and_shows_where_they_are_held(env
     env.store.add_file(kind="dicom", name="b.dcm", state="deleted", study_id=study.id, sop_uid="1.2.9.2")
     env.store.add_file(kind="rrdf", name="x_rrdf_20261027_133000.h5", state="seen", study_id=None,
                        scanner_folder=FOLDER, size=5)
-    strip = snap(env)["studies"][0]["strip"]
-    assert strip["dicom"] == {"in": False, "pi": 1, "out": True, "held": False, "grip": 1}
-    assert strip["rrdf"] == {"scanner": 1, "in": True, "pi": 0, "out": False, "held": False, "grip": 0}
 
-    assert not snap(env, clock_synced=False)["studies"][0]["strip"]["dicom"]["out"]  # waits, not held
+    def lines(**kw):
+        t = snap(env, **kw)["transfer"]
+        return t["in"], t["in_held"], t["out"], t["out_held"]
+
+    t = snap(env)["transfer"]
+    assert (t["scanner"], t["pi"], t["grip"]) == ({"dicom": None, "rrdf": 1}, {"dicom": 1, "rrdf": 0},
+                                                  {"dicom": 1, "rrdf": 0})
+    assert lines() == (True, False, True, False)
+    assert lines(clock_synced=False) == (True, False, False, False)  # uploads wait, nothing is held
+
+    env.store.raise_flag("RAW_LOGIN_REFUSED", "The scanner refused the RRDF login.", level="alert")
+    assert lines() == (False, True, True, False)  # RRDF held on the scanner: amber, no dots
+    env.store.clear_flags("RAW_LOGIN_REFUSED")
 
     env.store.set_key_status(PROJECT, "rejected")
-    dicom = snap(env)["studies"][0]["strip"]["dicom"]
-    assert not dicom["out"] and dicom["held"]  # held on the Pi until a working key is set
-
+    assert lines() == (True, False, False, True)  # held on the Pi until a working key is set
     env.store.set_key_status(PROJECT, "working")
-    refused = env.store.add_file(kind="dicom", name="c.dcm", state="refused", study_id=study.id, sop_uid="1.2.9.3")
-    dicom = snap(env)["studies"][0]["strip"]["dicom"]
-    assert dicom["pi"] == 2 and dicom["out"] and dicom["held"]  # one still uploading, one refused
+
+    env.store.add_file(kind="dicom", name="c.dcm", state="refused", study_id=study.id, sop_uid="1.2.9.3")
+    assert lines() == (True, False, True, False)  # one refused, the other still uploading: it moves
     env.store.move_file(env.store.files(study.id, kind="dicom", states=("staged",))[0].id, "sending")
     env.store.move_file(env.store.files(study.id, kind="dicom", states=("sending",))[0].id, "confirmed")
-    dicom = snap(env)["studies"][0]["strip"]["dicom"]
-    assert (dicom["pi"], dicom["out"], dicom["held"]) == (1, False, True) and refused
+    assert lines()[2:] == (False, True)  # only the refused file is left: amber
+
+    env.advance(600)  # the service stopped: nothing moves
+    assert lines() == (False, True, False, True)
 
 
-def test_the_strip_keeps_time_across_the_refresh_and_stands_still_under_reduced_motion():
-    assert 'dot.style.animationDelay = -(performance.now() % TRAVEL_MS) + "ms"' in dashboard.SCRIPT
-    assert "@media (prefers-reduced-motion: reduce) { .dot { animation:none;" in dashboard.PAGE
-    assert "animation:travel 1.6s linear infinite" in dashboard.PAGE and "const TRAVEL_MS = 1600;" in dashboard.SCRIPT
+def test_one_transfer_view_updated_in_place_and_still_under_reduced_motion():
+    page, script = dashboard.PAGE, dashboard.SCRIPT
+    assert page.count('id="transfer"') == 1 and "strip(" not in script  # one view for the Pi, none per session
+    body = script[script.index("function transfer(t)"):script.index("// Sessions whose")]
+    assert "createElement" not in body and "replaceChildren" not in body  # numbers change, the lines don't restart
+    assert "@media (prefers-reduced-motion: reduce) { .transfer .flow.on { animation:none; } }" in page
+    assert "http" not in page.split("<body>")[1]  # nothing loaded from the internet
