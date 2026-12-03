@@ -113,6 +113,7 @@ def cmd_channel_file(args) -> int:
     (out / CHANNEL_SIGNATURE).unlink(missing_ok=True)
     print(f"Wrote {out / CHANNEL_FILE}: {args.channel} -> {manifest.version}. Next, sign it:")
     print(f"  ssh-keygen -Y sign -f ~/.ssh/hyperwheel-release -n hyperwheel-release {out / CHANNEL_FILE}")
+    print("  (With the backup key, release-signer-2: the same command with -f naming its file.)")
     print(f"Then: .venv/bin/python tools/release/publish.py channel {out}")
     return 0
 
@@ -200,6 +201,7 @@ def cmd_admin_file(args, ask=input, say=print, published=published_admin) -> int
     (out / ADMIN_SIGNATURE).unlink(missing_ok=True)
     say(f"Wrote {out / ADMIN_FILE}: version {serial} of the admin password (the hash only). Next, sign it:")
     say(f"  ssh-keygen -Y sign -f ~/.ssh/hyperwheel-release -n hyperwheel-release {out / ADMIN_FILE}")
+    say("  (With the backup key, release-signer-2: the same command with -f naming its file.)")
     say(f"Then: .venv/bin/python tools/release/publish.py admin {out}")
     return 0
 

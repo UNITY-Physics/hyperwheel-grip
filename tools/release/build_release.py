@@ -105,6 +105,7 @@ def build(args) -> int:
     print(f"Built {folder} ({len(files)} files, {total:.1f} MB): {components}")
     print("Next, on the release signer's Mac (asks for the key's passphrase):")
     print(f"  ssh-keygen -Y sign -f ~/.ssh/hyperwheel-release -n hyperwheel-release {folder}/manifest.json")
+    print("  (With the backup key, release-signer-2: the same command with -f naming its file.)")
     print(f"Then: .venv/bin/python tools/release/build_release.py pack {folder}")
     return 0
 

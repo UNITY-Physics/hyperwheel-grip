@@ -25,6 +25,7 @@ on:
       - "tools/release/fetch_debs.sh"  # the test image's release fetches its packages with it
       - "release/debs.list"
       - "release/debs.lock"
+      - "release/allowed_signers"  # copied into the image as the Pi's list of release signers
 
 permissions:
   contents: read
