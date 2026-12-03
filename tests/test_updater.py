@@ -810,6 +810,8 @@ class Damaged:
         self.works(version, works)
         (folder / "release/install.sh").write_text(
             f'echo "install {version} $*" >>"{self.ran}"\n'
+            # Run through the previous link, the installer would flip it under itself part-way through.
+            f'case "$0" in */previous/*) echo "run through the previous link" >>"{self.ran}" ;; esac\n'
             f'cd "{self.opt}" && ln -sfn "$(readlink current)" previous && ln -sfn releases/{version} current\n')
 
     def works(self, version: str, works: bool) -> None:
@@ -896,7 +898,7 @@ def test_a_damaged_release_on_hold_stays(damaged):
     assert "on hold" in second.stdout and damaged.current() == "0.1.28" and damaged.runs() == []
 
 
-def test_the_probe_catches_an_emptied_main_module(tmp_path):
+def test_the_probe_catches_an_emptied_module_the_check_needs(tmp_path):
     """python -m hyperwheel runs __main__.py: emptied by a power cut, it runs and does nothing, so the script's
     probe must import what the check runs, not just the updater."""
     import re
@@ -906,13 +908,13 @@ def test_the_probe_catches_an_emptied_main_module(tmp_path):
     from hyperwheel.installer import UNITS
     probe = re.search(r'python" -c "([^"]+)"', UNITS["hyperwheel-update-check.sh"]).group(1)
     src = Path(__file__).resolve().parents[1] / "src" / "hyperwheel"
-    results = []
-    for emptied in (False, True):
-        site = tmp_path / ("emptied" if emptied else "intact")
+    results = {}
+    for emptied in (None, "__main__.py", "updater.py", "dashboard.py"):
+        site = tmp_path / (emptied or "intact")
         shutil.copytree(src, site / "hyperwheel")
         if emptied:
-            (site / "hyperwheel" / "__main__.py").write_text("")
+            (site / "hyperwheel" / emptied).write_text("")
         run = subprocess.run([sys.executable, "-c", probe], capture_output=True,
                              env={**os.environ, "PYTHONPATH": str(site)})
-        results.append(run.returncode)
-    assert results[0] == 0 and results[1] != 0
+        results[emptied] = run.returncode
+    assert results[None] == 0 and all(results[name] != 0 for name in results if name)

@@ -681,7 +681,7 @@ broken=$state/current-broken
 mkdir -p "$state"
 # An import of what the check runs, not just "did it run": an emptied file runs and does nothing. The error,
 # which names the damaged file, goes to the journal.
-if "$opt/current/venv/bin/python" -c "from hyperwheel.__main__ import main; import hyperwheel.updater" >/dev/null; then
+if "$opt/current/venv/bin/python" -c "from hyperwheel.__main__ import main; from hyperwheel.updater import main, Updater" >/dev/null; then
     rm -f "$broken"
     exec "$opt/current/venv/bin/python" -m hyperwheel update check
 fi
@@ -700,7 +700,7 @@ if [ -e "$root/etc/hyperwheel/update-hold" ]; then
     exit 1
 fi
 if [ -z "$previous" ] || [ "$previous" = "$current" ] ||
-        ! "$opt/previous/venv/bin/python" -c "from hyperwheel.__main__ import main; import hyperwheel.updater" \
+        ! "$opt/previous/venv/bin/python" -c "from hyperwheel.__main__ import main; from hyperwheel.updater import main, Updater" \
             >/dev/null 2>&1; then
     echo "ALERT: release $current can't run its update check, and there is no working release to go back to."
     exit 1
@@ -730,7 +730,7 @@ with open(os.path.join(state, ".installing"), "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)  # what the updater holds while it installs: hyperwheel datasets waits
     sys.exit(subprocess.call(sys.argv[4:]))
 ' "$state" "$current" "it couldn't run its update check, so the Pi went back to $previous" \
-    sh "$opt/previous/release/install.sh" --signers "$root/etc/hyperwheel/release_allowed_signers" \
+    sh "$opt/releases/$previous/release/install.sh" --signers "$root/etc/hyperwheel/release_allowed_signers" \
     --service-user @USER@
 code=$?
 if [ "$(basename "$(readlink "$opt/current")")" != "$previous" ]; then
