@@ -443,6 +443,37 @@ def test_a_different_file_with_the_same_name_is_still_a_clash(env, scanner):
     assert (folder / PHANTOM_RAW[0]).read_bytes() == b"something else"  # never overwritten
 
 
+def test_a_full_size_file_another_row_owns_is_still_a_clash(env, scanner):
+    uid = phantom_study(env)
+    data = raw(scanner, FOLDER, PHANTOM_RAW[0])
+    study = env.store.study_by_uid(uid)
+    final = env.site.staging_dir / study.project / uid / "RRDF" / PHANTOM_RAW[0]
+    final.parent.mkdir(parents=True, exist_ok=True)
+    final.write_bytes(data)
+    env.store.add_file(kind="rrdf", name=PHANTOM_RAW[0], state="pulled", study_id=study.id,
+                       scanner_folder="rrdf_20261027_090000", path=str(final), size=len(data))
+    p = puller(env, scanner)
+    p.pull_once()
+    p.pull_once()
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "seen"  # not taken as this pull's own
+    assert [fl for fl in env.store.open_flags() if fl.code == "RAW_NAME_CLASH"]
+
+
+def test_recording_an_interrupted_pull_clears_its_earlier_clash_flag(env, scanner):
+    uid = phantom_study(env)
+    data = raw(scanner, FOLDER, PHANTOM_RAW[0])
+    p = puller(env, scanner)
+    p.pull_once()
+    study = env.store.study_by_uid(uid)
+    final = env.site.staging_dir / study.project / uid / "RRDF" / PHANTOM_RAW[0]
+    final.parent.mkdir(parents=True, exist_ok=True)
+    final.write_bytes(data)  # put in place before a restart, as an older release then flagged it
+    env.store.raise_flag("RAW_NAME_CLASH", "clash", level="alert", ref=f"{FOLDER}/{PHANTOM_RAW[0]}")  # as _pull does
+    p.pull_once()
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "pulled" and scanner.reads == []
+    assert not [fl for fl in env.store.open_flags() if fl.code == "RAW_NAME_CLASH"]
+
+
 # ---- when the scanner is read ------------------------------------------------------------------------------
 
 
