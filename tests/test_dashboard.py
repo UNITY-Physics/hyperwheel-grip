@@ -436,3 +436,13 @@ def test_show_sequences_stays_open_across_the_refresh_and_is_closed_at_first():
     script = dashboard.SCRIPT
     assert 'el("details", "seq")' in script and "det.open = openLists.has(st.id)" in script
     assert "openLists.add(st.id)" in script and "openLists.delete(st.id)" in script
+
+
+def test_an_odd_series_number_never_breaks_the_page(env):
+    """isdigit() is true for "²", which int() refuses: one such upload through OE2 mustn't stop /api/status (the
+    updater's idle and health checks read it too)."""
+    study = env.store.add_study("1.2.11", state="ready", project=PROJECT, raw_checked_at=env.clock())
+    for i, number in enumerate(("\u00b2", " 4 ", None)):
+        env.store.add_file(kind="dicom", name=f"{i}.dcm", state="staged", study_id=study.id, sop_uid=f"1.2.11.{i}",
+                           series_uid=f"1.2.11.9.{i}", series_number=number)
+    assert [x["number"] for x in snap(env)["studies"][0]["series"]] == ["4", "\u00b2", ""]

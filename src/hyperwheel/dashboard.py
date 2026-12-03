@@ -79,9 +79,9 @@ def _sequences(dicom: list, rrdf: list) -> tuple[list[dict], list[dict]]:
         by_series.setdefault(f.series_uid or "", []).append(f)
     series = []
     for files in by_series.values():
-        number = next((f.series_number for f in files if f.series_number), "")
+        number = next((f.series_number.strip() for f in files if f.series_number), "")
         started = min((f.acquisition_time for f in files if f.acquisition_time), default="")
-        series.append(((int(number) if number.isdigit() else float("inf"), started),
+        series.append(((int(number) if number.isdecimal() else float("inf"), started),
                        {"number": number, "description": files[0].series_description or "",
                         "total": len(files), "on_grip": _on_grip(files)}))
     files = []
