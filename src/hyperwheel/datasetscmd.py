@@ -734,7 +734,7 @@ class Datasets:
                 failing = any(f.code in ("RAW_PULL_FAILING", "RAW_LOGIN_REFUSED") for f in store.open_flags())
             finally:
                 store.close()
-        return len(sessions) if failing else len([s for s in sessions if rawpull.listing_due(s, time.time())])
+        return len(sessions) if failing else len([s for s in sessions if rawpull.listing_due(s)])
 
     def _open_for_change(self) -> Store | None:
         """The state store, to change. A store that exists but can't be opened stops the command: what's waiting

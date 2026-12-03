@@ -228,10 +228,6 @@ def test_archive_after_watch_period_drops_patient_data(env):
     assert env.store.study(study.id).state == "uploaded"
     env.advance(8 * 86400)
     organiser(env).housekeeping()
-    # The scanner was never read for its RRDF (switched off since): kept until it has been.
-    assert env.store.study(study.id).state == "uploaded"
-    env.store.update_study(study.id, raw_checked_at=env.clock())
-    organiser(env).housekeeping()
     study = env.store.study(study.id)
     assert study.state == "archived" and study.patient_id is None and study.patient_name is None
 

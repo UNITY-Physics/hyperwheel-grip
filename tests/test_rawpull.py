@@ -446,35 +446,16 @@ def test_a_different_file_with_the_same_name_is_still_a_clash(env, scanner):
 # ---- when the scanner is read ------------------------------------------------------------------------------
 
 
-def test_a_normal_exam_takes_three_logins_then_none(env, scanner):
-    """Sent once at the end: the first listing, the second listing that fetches, and the hour check."""
-    uid = phantom_study(env)
-    for name in PHANTOM_RAW:
-        raw(scanner, FOLDER, name)
-    p = puller(env, scanner)
-    for _ in range(240):  # an hour of local rounds every 15 s
-        p.pull_once()
-        env.advance(15)
-    assert scanner.connections == 2 and len(scanner.reads) == 9
-    late = raw(scanner, FOLDER, "late_rrdf_20261027_150000.h5")
-    for _ in range(4 * 24 * 60):  # four more days
-        p.pull_once()
-        env.advance(15)
-    assert scanner.connections == 4  # the hour check, then the second listing for the file it found
-    study = env.store.study_by_uid(uid)
-    row = env.store.rrdf_file(FOLDER, "late_rrdf_20261027_150000.h5")
-    assert row.state == "pulled" and row.study_id == study.id and Path(row.path).read_bytes() == late
-
-
-def test_an_exam_with_nothing_new_at_the_hour_check_takes_three_logins(env, scanner):
+def test_a_normal_exam_takes_two_logins_then_none(env, scanner):
+    """Sent once at the end: the first listing, and the second listing that fetches. Then nothing for days."""
     phantom_study(env)
     for name in PHANTOM_RAW:
         raw(scanner, FOLDER, name)
     p = puller(env, scanner)
-    for _ in range(2 * 24 * 60 * 4):  # two days of rounds
+    for _ in range(4 * 24 * 60 * 4):  # four days of local rounds every 15 s
         p.pull_once()
         env.advance(15)
-    assert scanner.connections == 3
+    assert scanner.connections == 2 and len(scanner.reads) == 9
 
 
 def test_a_second_part_is_listed_again(env, scanner):
@@ -493,16 +474,15 @@ def test_a_second_part_is_listed_again(env, scanner):
     env.orthanc.receive(data)
     env.orthanc.stable(uid)
     Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).follow()
-    env.advance(15)
-    p.pull_once()
-    env.advance(15)
-    p.pull_once()
+    for _ in range(4 * 60):  # an hour of rounds
+        env.advance(15)
+        p.pull_once()
     assert scanner.connections == 4
     assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[5]).state == "pulled"
 
 
 def test_scanner_off_is_tried_every_few_minutes_for_as_long_as_it_takes(env, scanner):
-    uid = phantom_study(env)
+    phantom_study(env)
     raw(scanner, FOLDER, PHANTOM_RAW[0])
     scanner.fail = True
     p = puller(env, scanner)
@@ -510,12 +490,7 @@ def test_scanner_off_is_tried_every_few_minutes_for_as_long_as_it_takes(env, sca
         p.pull_once()
         env.advance(15)
     assert 15 <= scanner.attempts <= 21  # every 3 minutes, not every round
-    env.advance(10 * 86400)  # off for days: still tried, and the study isn't archived meanwhile
-    study = env.store.study_by_uid(uid)
-    env.store.move_study(study.id, "uploading")
-    env.store.move_study(study.id, "uploaded")
-    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).housekeeping()
-    assert env.store.study(study.id).state == "uploaded"
+    env.advance(10 * 86400)
     scanner.fail = False
     p.pull_once()
     env.advance(15)
@@ -523,15 +498,68 @@ def test_scanner_off_is_tried_every_few_minutes_for_as_long_as_it_takes(env, sca
     assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "pulled"
 
 
-def test_the_hour_check_doesnt_hold_safe_to_switch_off(env, scanner):
-    from hyperwheel.rawpull import first_listing_due, listing_due
+def test_rrdf_of_a_session_archived_before_the_scanner_could_be_read_goes_to_that_session(env, scanner):
+    """After a scanner upgrade the RRDF password changes: the session is archived after 7 days (patient data
+    cleared, gone from the Upload Monitor), and its RRDF still goes up under its StudyInstanceUID once the new
+    password is set."""
+    from hyperwheel.dashboard import HEARTBEAT, snapshot
     uid = phantom_study(env)
-    study = env.store.study_by_uid(uid)
-    assert first_listing_due(study)
+    contents = {name: raw(scanner, FOLDER, name) for name in PHANTOM_RAW[:2]}
+    scanner.refuse_login = True
     p = puller(env, scanner)
     p.pull_once()
+    env.uploader().run_once()
     study = env.store.study_by_uid(uid)
-    assert not first_listing_due(study) and not listing_due(study, env.clock())
-    env.advance(60 * 60)
-    study = env.store.study_by_uid(uid)
-    assert not first_listing_due(study) and listing_due(study, env.clock())
+    assert study.state == "uploaded" and study.raw_checked_at is None
+    env.advance(8 * 86400)
+    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).housekeeping()
+    study = env.store.study(study.id)
+    assert study.state == "archived" and study.patient_id is None and study.patient_name is None
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    snap = snapshot(env.store, env.site, env.routing, now=env.clock(), free_bytes=lambda p: 50 * 1024 ** 3)
+    assert snap["studies"] == [] and snap["safe_to_switch_off"]
+
+    scanner.refuse_login = False  # the new password is set
+    env.advance(RawPuller.LOGIN_RETRY_S)
+    p.pull_once()
+    env.advance(15)
+    p.pull_once()
+    assert env.store.study(study.id).state == "uploading"
+    env.uploader().run_once()
+    on_grip = env.fake.study_for(uid).raw
+    assert {name: bytes(on_grip[name].data) for name in contents} == contents
+    assert {f.state for f in env.store.files(study.id, kind="rrdf")} == {"deleted"}
+
+
+def test_a_file_that_cant_be_fetched_doesnt_keep_the_pi_logging_in(env, scanner):
+    """One that vanished from the scanner before its second listing, and one with a clashing name: neither
+    brings back a listing every round."""
+    uid = phantom_study(env)
+    gone = raw(scanner, FOLDER, PHANTOM_RAW[0])
+    raw(scanner, FOLDER, PHANTOM_RAW[1])
+    clash = env.site.staging_dir / PROJECT / uid / "RRDF" / PHANTOM_RAW[1]
+    clash.parent.mkdir(parents=True)
+    clash.write_bytes(b"a different file")
+    p = puller(env, scanner)
+    p.pull_once()
+    (scanner.root / FOLDER / PHANTOM_RAW[0]).unlink()
+    for _ in range(4 * 60):  # an hour of rounds
+        env.advance(15)
+        p.pull_once()
+    assert scanner.connections == 2 and gone
+    assert [f.code for f in env.store.open_flags() if f.code == "RAW_NAME_CLASH"] == ["RAW_NAME_CLASH"]
+
+
+def test_low_disk_keeps_the_folder_listed_until_there_is_space(env, scanner):
+    phantom_study(env)
+    raw(scanner, FOLDER, PHANTOM_RAW[0])
+    free = {"bytes": 3 * 1024 ** 3}
+    p = RawPuller(env.store, env.site, scanner.connect, clock=env.clock, free_bytes=lambda path: free["bytes"])
+    p.pull_once()
+    env.advance(15)
+    p.pull_once()
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "seen"
+    free["bytes"] = 10 ** 12  # uploads freed space
+    env.advance(15)
+    p.pull_once()
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "pulled"

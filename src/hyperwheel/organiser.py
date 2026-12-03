@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import checks, rawpull
+from . import checks
 from .config import Project, Routing, SiteConfig
 from .dicominfo import InstanceInfo, instance_info
 from .ids import login_from_operators_name, is_uid
@@ -259,8 +259,6 @@ class Organiser:
         cutoff = self.clock() - self.site.rrdf.watch_days * 86400
         for study in self.store.studies(states=("uploaded",)):
             if study.stable_at is not None and study.stable_at < cutoff:
-                if self.site.rrdf.enabled and rawpull.listing_due(study, self.clock()):
-                    continue  # the scanner hasn't been read for its RRDF yet: it may still come
                 # Nothing of this study is left on the Pi; keep no patient data either.
                 self.store.move_study(study.id, "archived", patient_id=None, patient_name=None, patient_sex=None,
                                       patient_birth_date=None)
