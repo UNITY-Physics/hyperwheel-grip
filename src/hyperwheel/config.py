@@ -389,6 +389,9 @@ def display_name_problem(name: str, project: str, projects: dict[str, Project]) 
     """Why ``name`` can't be the display name of dataset ``project`` (its name on the Pi), or None."""
     if not name or len(name) > DISPLAY_NAME_MAX or not name.isprintable() or name != name.strip():
         return f"a name is 1 to {DISPLAY_NAME_MAX} letters, digits, spaces or punctuation"
+    if name.isdigit():
+        # The datasets commands pick a dataset by its number in a list: a name "2" could pick the wrong one.
+        return "a name can't be only digits, because the commands pick datasets by number"
     return name_clash(name, project, projects)
 
 

@@ -176,7 +176,7 @@ def test_display_names_come_from_their_own_file_and_never_stop_routing(tmp_path,
     assert any("can't be read" in r.getMessage() for r in caplog.records)
 
 
-@pytest.mark.parametrize("name", ["", " Lead", "x" * 41, "Tab\there", "Bell\x07"])
+@pytest.mark.parametrize("name", ["", " Lead", "x" * 41, "Tab\there", "Bell\x07", "1", "12"])
 def test_a_display_name_is_short_printable_text(name):
     from hyperwheel.config import Project, display_name_problem
     assert display_name_problem(name, "a", {"a": Project("a", ("x",), "https://h/api", "https://h/t")})
