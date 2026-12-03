@@ -57,7 +57,7 @@ def _on_grip(files: list) -> int:
     return sum(f.state in ("confirmed", "deleted") for f in files)
 
 
-def _strip(state: str, dicom: list, rrdf: list, raw_waiting: int, raw_pending: bool, *, receiving_ok: bool,
+def _strip(state: str, dicom: list, rrdf: list, waiting: list, raw_pending: bool, *, receiving_ok: bool,
            fetching_ok: bool, offline: bool, key_blocked: bool) -> dict | None:
     """Where a session's files are: on the scanner, on the Pi, on GRIP. None once everything is on GRIP.
 
@@ -65,7 +65,9 @@ def _strip(state: str, dicom: list, rrdf: list, raw_waiting: int, raw_pending: b
     scanner because it can't be read, "held" that files on the Pi wait for a person (refused by GRIP, held for a
     check, or no working key). DICOM starts on the Pi: the Pi can't
     count what the scanner hasn't sent. RRDF counts every file in the scanner folder from the first listing, so
-    its total never counts up. A count of None isn't known yet, and an RRDF row of None means no RRDF."""
+    its total never counts up. A count of None isn't known yet, and an RRDF row of None means no RRDF. "bytes" is
+    [on GRIP, all], from the sizes the Pi recorded (DICOM on arrival, RRDF at the first listing)."""
+    raw_waiting = len(waiting)
     arriving = state in ("receiving", "stable", "checking")
     on_pi = {kind: [f for f in files if f.state not in DONE_FILE_STATES] for kind, files in (("dicom", dicom),
                                                                                               ("rrdf", rrdf))}
@@ -88,7 +90,9 @@ def _strip(state: str, dicom: list, rrdf: list, raw_waiting: int, raw_pending: b
         rrdf_row["scanner"] = None  # its folder isn't listed yet
     elif not (raw_pending or raw_waiting or rrdf):
         rrdf_row = None  # no RRDF for this session
-    return {"dicom": dicom_row, "rrdf": rrdf_row}
+    done = [f for f in dicom + rrdf if f.state in DONE_FILE_STATES]
+    return {"dicom": dicom_row, "rrdf": rrdf_row, "bytes": [sum(f.size or 0 for f in done),
+                                                            sum(f.size or 0 for f in dicom + rrdf + waiting)]}
 
 
 def strip_text(strip: dict | None) -> str:
@@ -117,7 +121,7 @@ def _transfer(cards: list[dict]) -> dict | None:
         dicom = sum(x["on_grip"] for x in newest["series"])
         return {"scanner": {"dicom": None, "rrdf": 0}, "pi": {"dicom": 0, "rrdf": 0},
                 "grip": {"dicom": dicom, "rrdf": len(newest["rrdf_files"])}, "in": False, "out": False,
-                "in_held": False, "out_held": False, "done": True}
+                "in_held": False, "out_held": False, "done": True, "bar": 1.0}
 
     def total(rows: list, key: str) -> int | None:
         values = [row[key] for row in rows]
@@ -131,7 +135,16 @@ def _transfer(cards: list[dict]) -> dict | None:
             "grip": {"dicom": total(dicoms, "grip"), "rrdf": total(rrdfs, "grip") if rrdfs else 0},
             "in": any(row["in"] for row in rows), "out": out,
             "in_held": not any(row["in"] for row in rows) and any(row["in_held"] for row in rows),
-            "out_held": not out and any(row["held"] for row in rows), "done": False}
+            "out_held": not out and any(row["held"] for row in rows), "done": False, "bar": _bar(moving)}
+
+
+def _bar(strips: list[dict]) -> float | None:
+    """How much is on GRIP, by bytes: RRDF files are far bigger than DICOM, so a count would race ahead and then
+    crawl. None until every count is known (images all in, folders listed), so the bar never jumps back."""
+    if any(s["dicom"]["pi"] is None or (s["rrdf"] and s["rrdf"]["scanner"] is None) for s in strips):
+        return None
+    on_grip, total = (sum(s["bytes"][i] for s in strips) for i in (0, 1))
+    return on_grip / total if total else None
 
 
 _RRDF_NAME = re.compile(r"^(.*)_rrdf_(\d{8}_\d{6})\.h5$")
@@ -224,7 +237,8 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         dicom = [f for f in files if f.kind == "dicom"]
         rrdf = [f for f in files if f.kind == "rrdf" and f.state != "seen"]
         folder = f"rrdf_{s.study_date}_{(s.study_time or '')[:6]}"
-        raw_waiting = len([f for f in store.files(kind="rrdf", states=("seen",)) if f.scanner_folder == folder])
+        waiting = [f for f in store.files(kind="rrdf", states=("seen",)) if f.scanner_folder == folder]
+        raw_waiting = len(waiting)
         raw_pending = site.rrdf.enabled and (raw_waiting > 0 or (listing_due(s) and bool(s.project)))
         if s.state in ("receiving", "stable", "checking"):
             receiving = True
@@ -234,7 +248,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             stuck = True
         flags = store.open_flags(study_id=s.id)
         key = store.key_status(s.project) if s.project else None
-        strip = _strip(s.state, dicom, rrdf, raw_waiting, raw_pending, receiving_ok=receiving_ok,
+        strip = _strip(s.state, dicom, rrdf, waiting, raw_pending, receiving_ok=receiving_ok,
                        fetching_ok=fetching_ok, offline=offline, key_blocked=bool(key and key[0] in _KEY_BLOCKED))
         series, rrdf_files = _sequences(dicom, rrdf)
         cards.append({
@@ -553,8 +567,10 @@ PAGE = """<!doctype html>
         <div><div class="tname">Pi</div><div id="t-pd"></div><div id="t-pr"></div></div>
         <div><div class="tname">GRIP</div><div id="t-gd"></div><div id="t-gr"></div></div>
       </div>
-      <div class="tbar"><div id="t-bar"></div></div>
-      <div class="tsum" id="t-sum"></div>
+      <div id="t-progress">
+        <div class="tbar"><div id="t-bar"></div></div>
+        <div class="tsum" id="t-sum"></div>
+      </div>
     </div>
     <div id="general"></div>
   </section>
@@ -605,7 +621,9 @@ function transfer(t) {
                 (t.grip.rrdf || 0);
   const onGrip = (t.grip.dicom || 0) + (t.grip.rrdf || 0);
   const bar = document.getElementById("t-bar");
-  bar.style.width = (total ? onGrip / total * 100 : 0) + "%";
+  // By bytes, and only once every count is known, so it never jumps back.
+  document.getElementById("t-progress").hidden = t.bar === null;
+  bar.style.width = (t.bar || 0) * 100 + "%";
   bar.classList.toggle("done", t.done);
   document.getElementById("t-arrow").setAttribute("opacity", t.done ? "0" : "1");
   document.getElementById("t-tick").setAttribute("opacity", t.done ? "1" : "0");

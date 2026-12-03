@@ -58,12 +58,12 @@ def test_states_an_operator_sees(env, scanner):
     card = s["studies"][0]
     assert card["session"] == "2026-10-27 13:28" and card["project"] == PROJECT
     assert card["patient_id"] == PATIENT_ID
-    assert card["strip"] == {
+    assert {k: v for k, v in card["strip"].items() if k != "bytes"} == {
         "dicom": {"in": False, "in_held": False, "pi": 11, "out": True, "held": False, "grip": 0},
         "rrdf": {"scanner": None, "in": True, "in_held": False, "pi": 0, "out": False, "held": False, "grip": 0}}
     assert s["transfer"] == {"scanner": {"dicom": None, "rrdf": None}, "pi": {"dicom": 11, "rrdf": 0},
                              "grip": {"dicom": 0, "rrdf": 0}, "in": True, "out": True, "in_held": False,
-                             "out_held": False, "done": False}
+                             "out_held": False, "done": False, "bar": None}  # no bar before the first listing
 
     svc.local_round(env.store, organiser, puller)
     svc.local_round(env.store, organiser, puller)
@@ -76,7 +76,7 @@ def test_states_an_operator_sees(env, scanner):
     card = s["studies"][0]
     assert card["strip"] is None and card["state"] == "On GRIP"
     # Finished: the newest session's files, all on GRIP, until the next session starts.
-    assert s["transfer"]["done"] and s["transfer"]["grip"] == {"dicom": 11, "rrdf": 9}
+    assert s["transfer"]["done"] and s["transfer"]["grip"] == {"dicom": 11, "rrdf": 9} and s["transfer"]["bar"] == 1
     assert s["transfer"]["pi"] == {"dicom": 0, "rrdf": 0} and not (s["transfer"]["in"] or s["transfer"]["out"])
     assert sum(x["on_grip"] for x in card["series"]) == 11 and len(card["rrdf_files"]) == 9
     assert s["keys"] == [{"project": PROJECT, "status": "Working", "ok": True}]
@@ -497,6 +497,21 @@ def test_the_transfer_view_moves_only_where_files_move_and_turns_amber_where_the
 
     env.advance(600)  # the service stopped: nothing moves
     assert lines() == (False, True, False, True)
+
+
+def test_the_bar_counts_bytes_and_waits_for_the_first_listing(env):
+    """RRDF files are far bigger than DICOM: by file count the bar would race ahead and then crawl."""
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.10", state="uploading", project=PROJECT, study_date="20261027",
+                                study_time="132802", stable_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="deleted", study_id=study.id, sop_uid="1.2.10.1", size=100)
+    env.store.add_file(kind="dicom", name="b.dcm", state="staged", study_id=study.id, sop_uid="1.2.10.2", size=100)
+    assert snap(env)["transfer"]["bar"] is None  # its folder isn't listed yet: no bar
+    env.store.add_file(kind="rrdf", name="x_rrdf_20261027_133000.h5", state="seen", study_id=None,
+                       scanner_folder=FOLDER, size=800)
+    t = snap(env)["transfer"]
+    assert t["bar"] == pytest.approx(0.1)  # 1 of 3 files, but 100 of 1000 bytes
+    assert 'document.getElementById("t-progress").hidden = t.bar === null;' in dashboard.SCRIPT
 
 
 def test_one_transfer_view_updated_in_place_and_still_under_reduced_motion():
