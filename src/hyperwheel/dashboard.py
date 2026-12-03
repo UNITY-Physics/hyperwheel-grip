@@ -30,7 +30,7 @@ from .config import DashboardSettings, Routing, SiteConfig
 from .ids import login_from_operators_name
 from .organiser import STUCK_S
 from .rawpull import listing_due
-from .state import PENDING_FILE_STATES, Store
+from .state import DONE_FILE_STATES, PENDING_FILE_STATES, Store
 
 log = logging.getLogger("hyperwheel.dashboard")
 
@@ -57,15 +57,36 @@ def _on_grip(files: list) -> int:
     return sum(f.state in ("confirmed", "deleted") for f in files)
 
 
-def _count_texts(state: str, dicom: list, rrdf: list, raw_pending: bool) -> tuple[str, str]:
-    """What to say about a study's files. A count of 0/0 only means they aren't listed yet, so it isn't shown."""
+def _strip(state: str, dicom: list, rrdf: list, raw_waiting: int, raw_pending: bool, *, scanner_down: bool,
+           offline: bool, key_blocked: bool) -> dict | None:
+    """Where a session's files are: on the scanner, on the Pi, on GRIP. None once everything is on GRIP.
+
+    "in" and "out" say whether files are moving now (scanner to Pi, Pi to GRIP), "held" that files on the Pi wait
+    for a person (refused by GRIP, held for a check, or no working key). DICOM starts on the Pi: the Pi can't
+    count what the scanner hasn't sent. RRDF counts every file in the scanner folder from the first listing, so
+    its total never counts up. A count of None isn't known yet, and an RRDF row of None means no RRDF."""
     arriving = state in ("receiving", "stable", "checking")
-    dicom_text = "DICOM receiving" if arriving and not dicom else f"DICOM {_on_grip(dicom)}/{len(dicom)} on GRIP"
-    if not rrdf:
-        raw_text = "RRDF still to come" if arriving or raw_pending else "No RRDF"
-    else:
-        raw_text = f"RRDF {_on_grip(rrdf)}/{len(rrdf)} on GRIP" + (" (still fetching)" if raw_pending else "")
-    return dicom_text, raw_text
+    on_pi = {kind: [f for f in files if f.state not in DONE_FILE_STATES] for kind, files in (("dicom", dicom),
+                                                                                              ("rrdf", rrdf))}
+    if not (arriving or raw_pending or on_pi["dicom"] or on_pi["rrdf"]):
+        return None
+    held = state == "held"
+
+    def out(files: list) -> dict:
+        moving = not (held or key_blocked or offline) and any(f.state in PENDING_FILE_STATES for f in files)
+        stopped = bool(files) and (held or key_blocked or any(f.state == "refused" for f in files))
+        return {"pi": len(files), "out": moving, "held": stopped}
+
+    dicom_row = {"in": arriving, **out(on_pi["dicom"]), "grip": _on_grip(dicom)}
+    if arriving and not dicom:
+        dicom_row["pi"] = None  # images arrive in Orthanc first and are counted once the session is complete
+    rrdf_row = {"scanner": raw_waiting, "in": raw_pending and not scanner_down, **out(on_pi["rrdf"]),
+                "grip": _on_grip(rrdf)}
+    if (arriving or raw_pending) and not raw_waiting and not rrdf:
+        rrdf_row["scanner"] = None  # its folder isn't listed yet
+    elif not (raw_pending or raw_waiting or rrdf):
+        rrdf_row = None  # no RRDF for this session
+    return {"dicom": dicom_row, "rrdf": rrdf_row}
 
 
 _RRDF_NAME = re.compile(r"^(.*)_rrdf_(\d{8}_\d{6})\.h5$")
@@ -136,6 +157,12 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
     # still arriving, so the page mustn't say it's safe to switch off.
     resent = any(s.stable_at is None and now - s.updated_at <= STUCK_S for s in store.studies(states=("unrouted",)))
     studies = [s for s in store.studies() if s.state not in _HIDDEN]
+    links = reach.read(store)
+    heartbeat = store.cursor(HEARTBEAT)
+    running = bool(heartbeat) and now - heartbeat <= 300
+    scanner_down = running and links.scanner_down(now)
+    # Uploads can't move now: the service isn't running, there's no internet, or the clock isn't set.
+    offline = not running or scanner_down or links.internet_down(now) or clock_synced is False
     cards, receiving, fetching = [], resent, False
     stuck = False  # something of a shown session isn't on GRIP and isn't waiting to upload (refused, or held)
     for s in sorted(studies, key=lambda s: (s.study_date or "", s.study_time or ""), reverse=True):
@@ -159,7 +186,9 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         if s.state == "held" or any(f.state == "refused" for f in files):
             stuck = True
         flags = store.open_flags(study_id=s.id)
-        dicom_text, raw_text = _count_texts(s.state, dicom, rrdf, raw_pending)
+        key = store.key_status(s.project) if s.project else None
+        strip = _strip(s.state, dicom, rrdf, raw_waiting, raw_pending, scanner_down=scanner_down, offline=offline,
+                       key_blocked=bool(key and key[0] in _KEY_BLOCKED))
         series, rrdf_files = _sequences(dicom, rrdf)
         cards.append({
             "id": s.id,
@@ -167,10 +196,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             "project": project or "",
             "patient_id": s.patient_id if s.patient_id is not None else "",
             "state": _STATE_TEXT.get(s.state, s.state),
-            "dicom": {"total": len(dicom), "on_grip": _on_grip(dicom),
-                      "text": dicom_text},
-            "raw": {"total": len(rrdf), "on_grip": _on_grip(rrdf),
-                    "still_fetching": raw_pending, "text": raw_text},
+            "strip": strip,
             "flags": [{"level": f.level, "text": f.detail} for f in flags],
             "series": series,
             "rrdf_files": rrdf_files,
@@ -184,10 +210,6 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
     general = [{"level": f.level, "text": f.detail} for f in store.open_flags() if f.study_id is None]
     if held := update_hold():
         general.append({"level": "flag", "text": held})
-    heartbeat = store.cursor(HEARTBEAT)
-    running = bool(heartbeat) and now - heartbeat <= 300
-    links = reach.read(store)
-    scanner_down = running and links.scanner_down(now)
     if not running:
         general.insert(0, {"level": "alert", "text": "The Hyperwheel service is not running. Nothing is being "
                                                      "fetched or uploaded. Please contact your Hyperwheel admin."})
@@ -424,9 +446,22 @@ PAGE = """<!doctype html>
   .study-head { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:baseline; }
   .study-title { font-weight:600; font-size:19px; }
   .meta { color:var(--sub); font-size:15px; }
-  .counts { display:flex; gap:10px; flex-wrap:wrap; margin-top:10px; }
-  .pill { padding:4px 10px; border-radius:6px; font-size:14px; font-weight:600; background:#eef4ff; color:var(--blue); }
-  .pill.done { background:#e3f5e8; color:var(--ok); }
+  .strip { display:grid; grid-template-columns:auto minmax(2.2em, auto) minmax(28px, 1fr) minmax(2.2em, auto)
+           minmax(28px, 1fr) minmax(2.2em, auto); align-items:center; gap:6px 8px; margin-top:12px;
+           max-width:560px; font-size:16px; }
+  .strip .h { font-size:13px; color:var(--sub); text-align:center; }
+  .strip .k { font-size:14px; font-weight:600; color:var(--sub); padding-right:4px; }
+  .strip .n { text-align:center; font-weight:600; font-variant-numeric:tabular-nums; }
+  .strip .n.zero { color:#aeaeb2; } .strip .n.held { color:var(--warn); }
+  .strip .none { grid-column:span 5; color:var(--sub); font-size:15px; }
+  .arrow { position:relative; height:2px; background:var(--line); }
+  .arrow::after { content:""; position:absolute; right:-2px; top:-5px; border:6px solid transparent;
+                  border-left:8px solid var(--line); border-right:0; }
+  .arrow.moving { background:#b3d1f0; } .arrow.moving::after { border-left-color:#b3d1f0; }
+  .dot { position:absolute; top:-4px; left:0; width:10px; height:10px; border-radius:50%; background:var(--blue);
+         animation:travel 1.6s linear infinite; }
+  @keyframes travel { from { left:0; } to { left:calc(100% - 10px); } }
+  @media (prefers-reduced-motion: reduce) { .dot { animation:none; left:calc(50% - 5px); } }
   details.seq { margin-top:10px; }
   details.seq > summary { cursor:pointer; color:var(--blue); font-weight:600; font-size:15px; padding:8px 0; }
   .seq-lists { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:8px 24px; }
@@ -473,6 +508,43 @@ function el(tag, cls, text) {
 }
 function flags(parent, list) {
   for (const f of list) parent.appendChild(el("div", "flag " + f.level, f.text));
+}
+// Every dot keeps time with one clock, so a strip redrawn by the refresh carries on where it was.
+const TRAVEL_MS = 1600;
+function arrow(moving) {
+  const a = el("span", "arrow" + (moving ? " moving" : ""));
+  if (moving) {
+    const dot = el("span", "dot");
+    dot.style.animationDelay = -(performance.now() % TRAVEL_MS) + "ms";
+    a.appendChild(dot);
+  }
+  return a;
+}
+function count(n, held) {
+  return el("span", "n" + (n === 0 ? " zero" : "") + (held ? " held" : ""), n === null ? "\u2026" : String(n));
+}
+function where(n, place) {
+  return n === null ? "not counted yet" : n + " " + place;
+}
+// Scanner -> Pi -> GRIP, with the number of files at each stage, while a session is still moving.
+function strip(x) {
+  const g = el("div", "strip");
+  for (const h of ["", "Scanner", "", "Pi", "", "GRIP"]) g.appendChild(el("span", "h", h));
+  const d = x.dicom, r = x.rrdf;
+  g.append(el("span", "k", "DICOM"), el("span", "n"), arrow(d.in), count(d.pi, d.held), arrow(d.out),
+           count(d.grip));
+  const said = ["DICOM: " + where(d.pi, "on the Pi") + ", " + d.grip + " on GRIP"];
+  if (r) {
+    g.append(el("span", "k", "RRDF"), count(r.scanner), arrow(r.in), count(r.pi, r.held), arrow(r.out),
+             count(r.grip));
+    said.push("RRDF: " + where(r.scanner, "on the scanner") + ", " + r.pi + " on the Pi, " + r.grip + " on GRIP");
+  } else {
+    g.append(el("span", "k", "RRDF"), el("span", "none", "No RRDF"));
+    said.push("No RRDF");
+  }
+  g.setAttribute("role", "img");
+  g.setAttribute("aria-label", said.join(". ") + ".");
+  return g;
 }
 // Sessions whose "Show sequences" is open: the page is redrawn every 5 s, and an open list stays open.
 const openLists = new Set();
@@ -522,12 +594,7 @@ function render(s) {
     head.appendChild(el("span", "meta", st.state));
     card.appendChild(head);
     card.appendChild(el("div", "meta", "ID: " + (st.patient_id.trim() ? st.patient_id : "(blank)")));
-    const counts = el("div", "counts");
-    const d = st.dicom, r = st.raw;
-    counts.appendChild(el("span", "pill" + (d.total && d.on_grip === d.total ? " done" : ""), d.text));
-    counts.appendChild(el("span", "pill" + (r.total && r.on_grip === r.total && !r.still_fetching ? " done" : ""),
-                          r.text));
-    card.appendChild(counts);
+    if (st.strip) card.appendChild(strip(st.strip));
     flags(card, st.flags);
     if (st.series.length || st.rrdf_files.length) card.appendChild(sequences(st));
     studies.appendChild(card);

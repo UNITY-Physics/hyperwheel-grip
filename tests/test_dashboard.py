@@ -57,7 +57,9 @@ def test_states_an_operator_sees(env, scanner):
     assert s["headline"] == "Fetching RRDF from the scanner" and not s["on_pi_complete"]
     card = s["studies"][0]
     assert card["session"] == "2026-10-27 13:28" and card["project"] == PROJECT
-    assert card["patient_id"] == PATIENT_ID and card["dicom"]["text"] == "DICOM 0/11 on GRIP"
+    assert card["patient_id"] == PATIENT_ID
+    assert card["strip"] == {"dicom": {"in": False, "pi": 11, "out": True, "held": False, "grip": 0},
+                             "rrdf": {"scanner": None, "in": True, "pi": 0, "out": False, "held": False, "grip": 0}}
 
     svc.local_round(env.store, organiser, puller)
     svc.local_round(env.store, organiser, puller)
@@ -67,8 +69,9 @@ def test_states_an_operator_sees(env, scanner):
     svc.upload_round(env.uploader())
     s = snap(env)
     assert s["headline"] == "Everything is on GRIP"
-    assert s["studies"][0]["dicom"]["text"] == "DICOM 11/11 on GRIP"
-    assert s["studies"][0]["raw"]["on_grip"] == 9 and s["studies"][0]["state"] == "On GRIP"
+    card = s["studies"][0]
+    assert card["strip"] is None and card["state"] == "On GRIP"  # the strip goes once everything is on GRIP
+    assert sum(x["on_grip"] for x in card["series"]) == 11 and len(card["rrdf_files"]) == 9
     assert s["keys"] == [{"project": PROJECT, "status": "Working", "ok": True}]
     assert env.store.study_by_uid(uid).state == "uploaded"
 
@@ -76,11 +79,12 @@ def test_states_an_operator_sees(env, scanner):
 def test_counts_say_receiving_until_they_mean_something(env):
     study = env.store.add_study("1.2.3", state="receiving", project=None, operators_name="site_a/sandbox")
     card = snap(env)["studies"][0]
-    assert card["dicom"]["text"] == "DICOM receiving" and card["raw"]["text"] == "RRDF still to come"
+    assert card["strip"]["dicom"]["pi"] is None and card["strip"]["dicom"]["in"]  # not counted until complete
+    assert card["strip"]["rrdf"]["scanner"] is None
     assert card["project"] == PROJECT  # from the routing, before the study is routed
     # More images arriving for a study already counted: the count still means something.
     env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.3.4")
-    assert snap(env)["studies"][0]["dicom"]["text"] == "DICOM 0/1 on GRIP"
+    assert snap(env)["studies"][0]["strip"]["dicom"]["pi"] == 1
 
 
 def test_files_waiting_for_a_key_say_so_not_uploading(env):
@@ -123,8 +127,10 @@ def test_files_waiting_for_a_key_say_so_not_uploading(env):
 
 
 def test_a_study_with_no_raw_data_says_so(env):
-    env.store.add_study("1.2.4", state="ready", project=PROJECT, raw_checked_at=env.clock())
-    assert snap(env)["studies"][0]["raw"]["text"] == "No RRDF"
+    study = env.store.add_study("1.2.4", state="ready", project=PROJECT, raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.4.1")
+    assert snap(env)["studies"][0]["strip"]["rrdf"] is None
+    assert 'el("span", "none", "No RRDF")' in dashboard.SCRIPT
 
 
 def test_connect_state_is_shown(env):
@@ -279,7 +285,7 @@ def test_a_study_with_no_raw_data_on_the_scanner_is_complete_at_the_first_look(e
     s = snap(env)
     assert env.store.study_by_uid(uid).state == "uploaded"
     assert s["headline"] == "Everything is on GRIP" and s["safe_to_switch_off"]
-    assert s["studies"][0]["raw"]["text"] == "No RRDF"
+    assert s["studies"][0]["strip"] is None and s["studies"][0]["rrdf_files"] == []
 
 
 def test_a_scanner_that_cant_be_read_doesnt_count_as_no_raw_data(env, scanner):
@@ -296,7 +302,7 @@ def test_a_scanner_that_cant_be_read_doesnt_count_as_no_raw_data(env, scanner):
     svc.local_round(env.store, organiser, puller)
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     s = snap(env)
-    assert s["studies"][0]["raw"]["text"] == "RRDF still to come" and not s["on_pi_complete"]
+    assert s["studies"][0]["strip"]["rrdf"]["scanner"] is None and not s["on_pi_complete"]
 
 
 def test_the_upload_monitor_also_listens_on_the_pi_itself():
@@ -446,3 +452,36 @@ def test_an_odd_series_number_never_breaks_the_page(env):
         env.store.add_file(kind="dicom", name=f"{i}.dcm", state="staged", study_id=study.id, sop_uid=f"1.2.11.{i}",
                            series_uid=f"1.2.11.9.{i}", series_number=number)
     assert [x["number"] for x in snap(env)["studies"][0]["series"]] == ["4", "\u00b2", ""]
+
+def test_the_strip_moves_only_where_files_move_and_shows_where_they_are_held(env):
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.9", state="uploading", project=PROJECT, study_date="20261027",
+                                study_time="132802", stable_at=env.clock(), raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.9.1")
+    env.store.add_file(kind="dicom", name="b.dcm", state="deleted", study_id=study.id, sop_uid="1.2.9.2")
+    env.store.add_file(kind="rrdf", name="x_rrdf_20261027_133000.h5", state="seen", study_id=None,
+                       scanner_folder=FOLDER, size=5)
+    strip = snap(env)["studies"][0]["strip"]
+    assert strip["dicom"] == {"in": False, "pi": 1, "out": True, "held": False, "grip": 1}
+    assert strip["rrdf"] == {"scanner": 1, "in": True, "pi": 0, "out": False, "held": False, "grip": 0}
+
+    assert not snap(env, clock_synced=False)["studies"][0]["strip"]["dicom"]["out"]  # waits, not held
+
+    env.store.set_key_status(PROJECT, "rejected")
+    dicom = snap(env)["studies"][0]["strip"]["dicom"]
+    assert not dicom["out"] and dicom["held"]  # held on the Pi until a working key is set
+
+    env.store.set_key_status(PROJECT, "working")
+    refused = env.store.add_file(kind="dicom", name="c.dcm", state="refused", study_id=study.id, sop_uid="1.2.9.3")
+    dicom = snap(env)["studies"][0]["strip"]["dicom"]
+    assert dicom["pi"] == 2 and dicom["out"] and dicom["held"]  # one still uploading, one refused
+    env.store.move_file(env.store.files(study.id, kind="dicom", states=("staged",))[0].id, "sending")
+    env.store.move_file(env.store.files(study.id, kind="dicom", states=("sending",))[0].id, "confirmed")
+    dicom = snap(env)["studies"][0]["strip"]["dicom"]
+    assert (dicom["pi"], dicom["out"], dicom["held"]) == (1, False, True) and refused
+
+
+def test_the_strip_keeps_time_across_the_refresh_and_stands_still_under_reduced_motion():
+    assert 'dot.style.animationDelay = -(performance.now() % TRAVEL_MS) + "ms"' in dashboard.SCRIPT
+    assert "@media (prefers-reduced-motion: reduce) { .dot { animation:none;" in dashboard.PAGE
+    assert "animation:travel 1.6s linear infinite" in dashboard.PAGE and "const TRAVEL_MS = 1600;" in dashboard.SCRIPT
