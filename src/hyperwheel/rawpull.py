@@ -28,8 +28,9 @@ from, so a study's RRDF is in its folder before its DICOM arrives.
   More DICOM for the study later, a second part, means a listing again. The
   last send therefore always finds every file.
 - While the scanner can't be reached, the Pi tries again every few minutes
-  until the study is archived, 7 days after its DICOM arrived. An archived
-  study is never listed again: RRDF not fetched by then stays on the scanner.
+  until the study is archived, 7 days after its DICOM arrived. After that it
+  is listed only if more DICOM for it arrives. RRDF not fetched by then stays
+  on the scanner.
 
 Releases before 0.1.16 held some raw files as "unassigned" (in
 ``stagingArea/_unassigned/``). They move into their study (``adopt_held``).
@@ -65,8 +66,10 @@ _BLOCK = 1024 * 1024
 
 
 def listing_due(study: Study) -> bool:
-    """The study's DICOM has finished arriving and its scanner folder hasn't been listed since."""
-    return study.stable_at is not None and (study.raw_checked_at is None or study.raw_checked_at < study.stable_at)
+    """The study's DICOM has finished arriving and its scanner folder hasn't been listed since.
+
+    No time comparison: each send clears raw_checked_at, so a clock that steps back can't skip a listing."""
+    return study.stable_at is not None and study.raw_checked_at is None
 
 
 class ScannerError(Exception):

@@ -138,7 +138,8 @@ class Organiser:
                 patient_id=first.patient_id, patient_name=first.patient_name, operators_name=first.operators_name,
                 patient_sex=first.patient_sex, patient_birth_date=first.patient_birth_date)
         last = max((i.acquisition for i in infos if i.acquisition), default=None)
-        fields = {"orthanc_id": orthanc_study_id, "stable_at": self.clock()}
+        # raw_checked_at cleared: this send's RRDF folder is listed again (rawpull.listing_due).
+        fields = {"orthanc_id": orthanc_study_id, "stable_at": self.clock(), "raw_checked_at": None}
         if last is not None:
             fields["last_acquisition"] = _iso(last)
         if study.state == "receiving":

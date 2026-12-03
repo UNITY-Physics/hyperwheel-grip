@@ -835,10 +835,11 @@ def test_a_second_part_not_listed_yet_counts_as_not_checked(pi, env):
     study = env.store.add_study("1.2.83", state="uploaded", project=PROJECT, stable_at=env.clock(),
                                 raw_checked_at=env.clock())
     env.advance(60)
-    env.store.update_study(study.id, stable_at=env.clock())  # a second part finished arriving since
+    env.store.update_study(study.id, stable_at=env.clock(), raw_checked_at=None)  # a second part since
     typed = Scripted(answers=["1", PROJECT, ""])
     assert pi.run("remove", typed) == 1
     assert "The Pi hasn't been able to check the scanner for RRDF of 1 of its sessions yet." in typed.text
+
 
 def test_a_failing_raw_data_fetch_also_needs_go_on(pi, env):
     pi.site = replace(pi.site, rrdf=replace(pi.site.rrdf, enabled=True))

@@ -481,6 +481,39 @@ def test_a_second_part_is_listed_again(env, scanner):
     assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[5]).state == "pulled"
 
 
+
+def test_a_second_part_is_listed_even_if_the_clock_stepped_back(env, scanner):
+    """A power cut between two parts: the Pi restarts with its clock behind, and the second part arrives before
+    the clock is set from the network. Its RRDF is fetched all the same."""
+    uid = phantom_study(env, series=PHANTOM_SERIES[:3])
+    raw(scanner, FOLDER, PHANTOM_RAW[1])
+    p = puller(env, scanner)
+    p.pull_once()
+    p.pull_once()
+    assert scanner.connections == 2
+    env.advance(-3600)
+    raw(scanner, FOLDER, PHANTOM_RAW[5])
+    _, data = make_dicom(uid, generate_uid(), acq="134807", description="FLAIR ISO", operators="site_a/sandbox",
+                         study_time="132802")
+    env.orthanc.receive(data)
+    env.orthanc.stable(uid)
+    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).follow()
+    for _ in range(4):
+        env.advance(15)
+        p.pull_once()
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[5]).state == "pulled"
+
+
+def test_a_session_with_no_folder_is_listed_once(env, scanner):
+    """No RRDF folder for the session (no raw data kept): one listing, then no more logins."""
+    phantom_study(env)
+    raw(scanner, "rrdf_20261027_090000", "other_session_rrdf_20261027_090000.h5")  # another session's folder
+    p = puller(env, scanner)
+    for _ in range(4 * 60):  # an hour of rounds
+        p.pull_once()
+        env.advance(15)
+    assert scanner.connections == 1 and scanner.reads == []
+
 def test_scanner_off_is_tried_every_few_minutes(env, scanner):
     phantom_study(env)
     raw(scanner, FOLDER, PHANTOM_RAW[0])
@@ -525,6 +558,7 @@ def test_an_archived_session_is_never_listed_again(env, scanner):
         p.pull_once()
     assert scanner.attempts == tries and scanner.reads == []
     assert env.store.files(kind="rrdf") == [] and env.store.study(study.id).state == "archived"
+
 
 def test_a_file_that_cant_be_fetched_doesnt_keep_the_pi_logging_in(env, scanner):
     """One that vanished from the scanner before its second listing, and one with a clashing name: neither

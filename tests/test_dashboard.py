@@ -393,6 +393,5 @@ def test_a_listing_that_is_due_holds_safe_to_switch_off(env, scanner):
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     assert snap(env)["safe_to_switch_off"]
     study = env.store.study_by_uid(uid)
-    env.store.update_study(study.id, stable_at=env.clock() + 1)  # a second part finished arriving
-    env.advance(2)
+    env.store.update_study(study.id, stable_at=env.clock(), raw_checked_at=None)  # a second part finished arriving
     assert not snap(env)["safe_to_switch_off"]
