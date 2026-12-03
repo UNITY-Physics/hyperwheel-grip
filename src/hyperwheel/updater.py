@@ -317,15 +317,10 @@ class Updater:
         return f"{up_to_date}. OS updates installed ({names}): restarting the Pi to use them"
 
     def os_failed(self) -> dict[str, str]:
-        try:
-            return json.loads(self.paths.os_failed.read_text())
-        except (OSError, ValueError):
-            return {}
+        return _read_json(self.paths.os_failed)
 
     def _os_failed(self, version: str, why: str) -> None:
-        failed = self.os_failed()
-        failed[version] = why
-        _write(self.paths.os_failed, json.dumps(failed, indent=2, sort_keys=True) + "\n")
+        _note_failed(self.paths.os_failed, version, why)
 
     # ---- 2. the channel file -------------------------------------------------------------
 
@@ -579,21 +574,13 @@ class Updater:
             return ""
 
     def hold_reason(self) -> str:
-        try:
-            return json.loads(self.paths.hold.read_text()).get("reason") or "no reason given"
-        except (OSError, ValueError):
-            return "no reason given"
+        return _read_json(self.paths.hold).get("reason") or "no reason given"
 
     def failed_versions(self) -> dict[str, str]:
-        try:
-            return json.loads(self.paths.failed.read_text())
-        except (OSError, ValueError):
-            return {}
+        return _read_json(self.paths.failed)
 
     def _failed(self, version: str, why: str) -> None:
-        failed = self.failed_versions()
-        failed[version] = why
-        _write(self.paths.failed, json.dumps(failed, indent=2, sort_keys=True) + "\n")
+        _note_failed(self.paths.failed, version, why)
 
     def _status(self, result: str, admin: str | None = None) -> None:
         log.info("Update check: %s", result)
@@ -625,14 +612,25 @@ class Updater:
                 shutil.rmtree(item) if item.is_dir() else item.unlink()
 
 
+def _read_json(path: Path) -> dict:
+    """A small record the updater keeps (failed versions, a hold), or {} if it's missing or unreadable."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _note_failed(path: Path, version: str, why: str) -> None:
+    failed = _read_json(path)
+    failed[version] = why
+    _write(path, json.dumps(failed, indent=2, sort_keys=True) + "\n")
+
+
 def hold_text(paths: Paths) -> str | None:
     """What the Upload Monitor and the doctor say about a hold, or None."""
     if not paths.hold.exists():
         return None
-    try:
-        hold = json.loads(paths.hold.read_text())
-    except (OSError, ValueError):
-        hold = {}
+    hold = _read_json(paths.hold)
     reason = f": {hold['reason']}" if hold.get("reason") else ""
     return f"Updates are on hold since {hold.get('since', '?')}{reason}. Release it with 'hyperwheel update release-hold'."
 

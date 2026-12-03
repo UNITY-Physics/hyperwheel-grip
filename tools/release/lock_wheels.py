@@ -10,10 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
-PLATFORM = ["--platform", "manylinux_2_28_aarch64", "--platform", "manylinux_2_26_aarch64",
-            "--platform", "manylinux_2_17_aarch64", "--platform", "manylinux2014_aarch64",
-            "--python-version", "3.13", "--implementation", "cp", "--only-binary=:all:", "--no-deps"]
+from build_release import PLATFORM, REPO  # the wheels the release build fetches are the ones locked here
 
 
 def pins() -> list[str]:
