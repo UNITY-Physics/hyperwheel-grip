@@ -375,3 +375,26 @@ def test_a_session_sent_again_that_never_finished_stops_counting_as_receiving_af
     env.advance(STUCK_S + 1)
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     assert snap(env)["on_pi_complete"]
+
+
+def test_only_the_first_listing_holds_safe_to_switch_off(env, scanner):
+    """The hour check an hour after the DICOM doesn't, and a second part's first listing does."""
+    from hyperwheel.organiser import Organiser
+    from hyperwheel.rawpull import RawPuller
+    svc = service(env, scanner)
+    organiser = Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock)
+    puller = RawPuller(env.store, env.site, scanner.connect, clock=env.clock, free_bytes=lambda p: 10 ** 12)
+    uid = phantom_study(env)
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    assert not snap(env)["safe_to_switch_off"]  # its folder not listed yet
+    svc.local_round(env.store, organiser, puller)
+    svc.upload_round(env.uploader())
+    env.advance(2 * 60 * 60)  # the hour check is due and the scanner is off
+    scanner.fail = True
+    svc.local_round(env.store, organiser, puller)
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    assert snap(env)["safe_to_switch_off"]
+    study = env.store.study_by_uid(uid)
+    env.store.update_study(study.id, stable_at=env.clock() + 1)  # a second part finished arriving
+    env.advance(2)
+    assert not snap(env)["safe_to_switch_off"]

@@ -233,6 +233,7 @@ def test_scanner_unreachable_alerts_after_30_minutes_and_clears(env, scanner):
     p.pull_once()
     assert [(f.code, f.level) for f in env.store.open_flags() if f.study_id is None] == [("RAW_PULL_FAILING", "alert")]
     scanner.fail = False
+    env.advance(RawPuller.RETRY_S)
     p.pull_once()
     assert not [f for f in env.store.open_flags() if f.code == "RAW_PULL_FAILING"]
 
@@ -440,3 +441,97 @@ def test_a_different_file_with_the_same_name_is_still_a_clash(env, scanner):
     p.pull_once()
     assert [fl for fl in env.store.open_flags() if fl.code == "RAW_NAME_CLASH"]
     assert (folder / PHANTOM_RAW[0]).read_bytes() == b"something else"  # never overwritten
+
+
+# ---- when the scanner is read ------------------------------------------------------------------------------
+
+
+def test_a_normal_exam_takes_three_logins_then_none(env, scanner):
+    """Sent once at the end: the first listing, the second listing that fetches, and the hour check."""
+    uid = phantom_study(env)
+    for name in PHANTOM_RAW:
+        raw(scanner, FOLDER, name)
+    p = puller(env, scanner)
+    for _ in range(240):  # an hour of local rounds every 15 s
+        p.pull_once()
+        env.advance(15)
+    assert scanner.connections == 2 and len(scanner.reads) == 9
+    late = raw(scanner, FOLDER, "late_rrdf_20261027_150000.h5")
+    for _ in range(4 * 24 * 60):  # four more days
+        p.pull_once()
+        env.advance(15)
+    assert scanner.connections == 4  # the hour check, then the second listing for the file it found
+    study = env.store.study_by_uid(uid)
+    row = env.store.rrdf_file(FOLDER, "late_rrdf_20261027_150000.h5")
+    assert row.state == "pulled" and row.study_id == study.id and Path(row.path).read_bytes() == late
+
+
+def test_an_exam_with_nothing_new_at_the_hour_check_takes_three_logins(env, scanner):
+    phantom_study(env)
+    for name in PHANTOM_RAW:
+        raw(scanner, FOLDER, name)
+    p = puller(env, scanner)
+    for _ in range(2 * 24 * 60 * 4):  # two days of rounds
+        p.pull_once()
+        env.advance(15)
+    assert scanner.connections == 3
+
+
+def test_a_second_part_is_listed_again(env, scanner):
+    uid = phantom_study(env, series=PHANTOM_SERIES[:3])
+    raw(scanner, FOLDER, PHANTOM_RAW[1])
+    p = puller(env, scanner)
+    p.pull_once()
+    p.pull_once()
+    env.advance(10 * 60)
+    p.pull_once()
+    assert scanner.connections == 2
+    raw(scanner, FOLDER, PHANTOM_RAW[5])  # scanned after the first part was sent
+    env.advance(5 * 60)
+    _, data = make_dicom(uid, generate_uid(), acq="134807", description="FLAIR ISO", operators="site_a/sandbox",
+                         study_time="132802")
+    env.orthanc.receive(data)
+    env.orthanc.stable(uid)
+    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).follow()
+    env.advance(15)
+    p.pull_once()
+    env.advance(15)
+    p.pull_once()
+    assert scanner.connections == 4
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[5]).state == "pulled"
+
+
+def test_scanner_off_is_tried_every_few_minutes_for_as_long_as_it_takes(env, scanner):
+    uid = phantom_study(env)
+    raw(scanner, FOLDER, PHANTOM_RAW[0])
+    scanner.fail = True
+    p = puller(env, scanner)
+    for _ in range(4 * 60):  # an hour of rounds every 15 s
+        p.pull_once()
+        env.advance(15)
+    assert 15 <= scanner.attempts <= 21  # every 3 minutes, not every round
+    env.advance(10 * 86400)  # off for days: still tried, and the study isn't archived meanwhile
+    study = env.store.study_by_uid(uid)
+    env.store.move_study(study.id, "uploading")
+    env.store.move_study(study.id, "uploaded")
+    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).housekeeping()
+    assert env.store.study(study.id).state == "uploaded"
+    scanner.fail = False
+    p.pull_once()
+    env.advance(15)
+    p.pull_once()
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "pulled"
+
+
+def test_the_hour_check_doesnt_hold_safe_to_switch_off(env, scanner):
+    from hyperwheel.rawpull import first_listing_due, listing_due
+    uid = phantom_study(env)
+    study = env.store.study_by_uid(uid)
+    assert first_listing_due(study)
+    p = puller(env, scanner)
+    p.pull_once()
+    study = env.store.study_by_uid(uid)
+    assert not first_listing_due(study) and not listing_due(study, env.clock())
+    env.advance(60 * 60)
+    study = env.store.study_by_uid(uid)
+    assert not first_listing_due(study) and listing_due(study, env.clock())

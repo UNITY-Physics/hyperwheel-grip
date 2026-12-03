@@ -184,9 +184,23 @@ matched folder is fetched, unless GRIP would refuse its name (empty or only
 spaces, a `/`, `\` or `..` in it, or over 255 bytes, or a
 space at either end): that one stays on
 the scanner and is flagged. Names stay unchanged. A file is pulled only once
-its size is the same on two listings. Folders are checked again for late files
-for 7 days. Releases before 0.1.16 held some raw files as unassigned: on
-update, they move into the study their folder names.
+its size is the same on two listings. Releases before 0.1.16 held some raw
+files as unassigned: on update, they move into the study their folder names.
+
+RRDF is the raw data the scanner makes the DICOM from, so a study's RRDF is in
+its folder before its DICOM arrives. The Pi reads the scanner only when there
+is a reason to:
+
+- the first listing, once a study's DICOM has finished arriving: the folder is
+  listed until everything in it is fetched (normally two logins, because of the
+  size check). More DICOM for the study later, a second part, means a first
+  listing again;
+- the hour check, about an hour after the study's last DICOM arrived: one more
+  listing, and anything new is fetched;
+- while the scanner can't be reached, a try every 3 minutes, for as long as it
+  takes. A study isn't archived until its folder has been listed.
+
+Only the first listing holds the Upload Monitor's "safe to switch off".
 
 File modification times on the scanner are not used: they are shown in a
 different time zone from the names.
@@ -214,8 +228,9 @@ ID. Missing raw data is never flagged. The phantom check uses the site's
 `phantom_patient_id`; a site without one skips it.
 
 Patient data in the state store (Patient ID, name, sex, birth date) is
-cleared when a study is archived, 7 days after it was last stable, and
-straight away for a login with no routing entry.
+cleared when a study is archived, 7 days after it was last stable (later if
+the scanner hasn't been read for its RRDF yet), and straight away for a login
+with no routing entry.
 
 ## Upload Monitor
 

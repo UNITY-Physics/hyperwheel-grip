@@ -66,7 +66,7 @@ class RrdfSettings:
     # Off for a site that saves no raw data: nothing is pulled and nothing is flagged.
     enabled: bool = True
     # A raw file belongs to the study whose StudyDate+StudyTime its scanner folder names (see rawpull).
-    # How long a study's scanner folder is checked again for late raw files.
+    # Days after its DICOM arrived that a study on GRIP is archived and its patient data removed from the Pi.
     watch_days: int = 7
     # No longer used (the Pi doesn't flag missing raw data). Kept so site settings that set it still load.
     folder_grace_minutes: int = 10

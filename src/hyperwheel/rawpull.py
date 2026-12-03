@@ -19,7 +19,19 @@ time in a file's name, and not the next study's start.
   in the folder are fetched, and they join the same study.
 - A file already fetched that shows up again with a different size is
   flagged, not fetched again: the Pi doesn't guess which version is right.
-- Folders are checked for 7 days after their study's DICOM arrived.
+
+When the scanner is read. RRDF is the raw data the scanner makes the DICOM
+from, so a study's RRDF is in its folder before its DICOM arrives.
+
+- The first listing: once a study's DICOM has finished arriving, its folder is
+  listed and everything in it fetched (a file still waiting for its second
+  listing keeps the study listed). More DICOM for the study later, a second
+  part, means a first listing again. Only the first listing holds the Upload
+  Monitor's "safe to switch off".
+- The hour check: about an hour after the study's last DICOM arrived, its
+  folder is listed once more and anything new fetched.
+- While the scanner can't be reached, the Pi tries again every few minutes,
+  for as long as it takes, and the study isn't archived meanwhile.
 
 Releases before 0.1.16 held some raw files as "unassigned" (in
 ``stagingArea/_unassigned/``). They move into their study (``adopt_held``).
@@ -52,6 +64,20 @@ log = logging.getLogger("hyperwheel.rawpull")
 
 _SETTLED = ("checking", "held", "ready", "uploading", "uploaded")
 _BLOCK = 1024 * 1024
+HOUR_CHECK_S = 60 * 60
+
+
+def first_listing_due(study: Study) -> bool:
+    """The study's DICOM has finished arriving and its scanner folder hasn't been listed since."""
+    return study.stable_at is not None and (study.raw_checked_at is None or study.raw_checked_at < study.stable_at)
+
+
+def listing_due(study: Study, now: float) -> bool:
+    """The first listing, or the hour check: a listing an hour or more after the study's last DICOM arrived."""
+    if first_listing_due(study):
+        return True
+    return (study.stable_at is not None and now >= study.stable_at + HOUR_CHECK_S
+            and study.raw_checked_at < study.stable_at + HOUR_CHECK_S)
 
 
 class ScannerError(Exception):
@@ -80,6 +106,8 @@ class RawPuller:
     # After a refused login, wait this long before trying again: repeated failed
     # logins could get the account locked on the scanner.
     LOGIN_RETRY_S = 15 * 60
+    # After the scanner couldn't be reached or read, wait this long before trying again.
+    RETRY_S = 3 * 60
 
     def __init__(self, store: Store, site: SiteConfig, connect: Callable[[], ScannerFiles], *,
                  clock: Callable[[], float] = time.time,
@@ -91,6 +119,7 @@ class RawPuller:
         self.free_bytes = free_bytes or (lambda p: shutil.disk_usage(p).free)
         self._failing_since: float | None = None
         self._login_refused_at: float | None = None
+        self._retry_at: float | None = None
 
     # ---- one pass -----------------------------------------------------------------
 
@@ -104,6 +133,8 @@ class RawPuller:
             return report
         if self._login_refused_at is not None and self.clock() - self._login_refused_at < self.LOGIN_RETRY_S:
             return report  # don't try the refused login again yet
+        if self._retry_at is not None and self.clock() < self._retry_at:
+            return report  # the scanner couldn't be reached just now
         try:
             scanner = self.connect()
         except LoginRefused:
@@ -129,16 +160,23 @@ class RawPuller:
         finally:
             scanner.close()
         self._failing_since = None
+        self._retry_at = None
         self.store.clear_flags("RAW_PULL_FAILING")
         return report
 
     def _watched(self) -> list[Study]:
-        cutoff = self.clock() - self.site.rrdf.watch_days * 86400
+        """Studies whose folder is to be listed now: a listing is due, or a file in it waits for its second
+        listing."""
+        now = self.clock()
+        waiting = {rrdf_folder_time(f.scanner_folder or "") for f in self.store.files(kind="rrdf", states=("seen",))}
+        waiting.discard(None)
         return [s for s in self.store.studies(states=_SETTLED)
-                if s.project and s.stable_at is not None and s.stable_at >= cutoff]
+                if s.project and s.stable_at is not None
+                and (listing_due(s, now) or parse_datetime(s.study_date, s.study_time) in waiting)]
 
     def _failed(self, why: str, watched: list[Study]) -> None:
         now = self.clock()
+        self._retry_at = now + self.RETRY_S
         if self._failing_since is None:
             self._failing_since = now
         log.warning("RRDF: can't read the scanner (%s). Will try again", why)
@@ -191,10 +229,9 @@ class RawPuller:
             if study.id in seen_folders:
                 continue
             # The scanner makes DICOM from raw data, so a study's raw data is on the scanner before its DICOM
-            # arrives. No folder now means no raw data: the study is complete without it. It's still watched,
-            # in case a folder turns up.
-            if study.raw_checked_at is None:
-                self.store.update_study(study.id, raw_checked_at=self.clock())
+            # arrives. No folder now means no raw data: the study is complete without it. The hour check
+            # still looks again.
+            self.store.update_study(study.id, raw_checked_at=self.clock())
 
     def _changed_on_scanner(self, folder: str, row: File, size: int) -> None:
         ref = f"{folder}/{row.name}"

@@ -105,6 +105,8 @@ def test_fetched_list_survives_upload_delete_and_the_patient_data_rule(env, scan
     pull(env, scanner)
     env.uploader().run_once()
 
+    env.advance(2 * 60 * 60)
+    pull(env, scanner)  # the hour check
     # Past the 7-day watch: patient data is cleared, the list of fetched raw files stays.
     env.advance(8 * 86400)
     Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).housekeeping()
@@ -135,7 +137,8 @@ def test_fetched_name_with_a_different_size_is_flagged_not_fetched(env, scanner,
     assert row.state == "deleted"
 
     raw(scanner, FOLDER, RAW_FIRST[0], size=310_000)  # same name, different size on the scanner
-    pull(env, scanner)
+    env.advance(2 * 60 * 60)
+    pull(env, scanner)  # the hour check sees it
     assert len(scanner.reads) == 1  # not fetched again
     assert env.store.rrdf_file(FOLDER, RAW_FIRST[0]).size == 300_000
     flags = [f for f in env.store.open_flags() if f.code == "RAW_CHANGED_ON_SCANNER"]
