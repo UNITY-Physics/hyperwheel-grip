@@ -57,7 +57,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from .installer import Layout, _atomic_link, sync_folder
+from .installer import Layout, _atomic_link, sync_folder, write_durably
 from .release import (CHANNELS, CHANNEL_FILE, CHANNEL_SIGNATURE, MANIFEST, RETIRED_CHANNELS, Channel, ReleaseError,
                       sha256_file, verify_channel, verify_release, version_key)
 
@@ -724,20 +724,7 @@ def _is_version(name: str) -> bool:
     return True
 
 
-def _write(path: Path, text: str) -> None:
-    """Replace the file in one step, on disk before this returns, so a power cut leaves the old or the new one."""
-    tmp = path.with_name(f".{path.name}.new")
-    with open(tmp, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.chmod(0o644)
-    os.replace(tmp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+_write = write_durably  # replaced in one step, on disk before this returns
 
 
 # ---- the live Pi ---------------------------------------------------------------------------

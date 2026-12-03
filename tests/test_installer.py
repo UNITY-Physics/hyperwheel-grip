@@ -565,13 +565,34 @@ def test_a_power_cut_mid_write_leaves_the_old_file_whole(tmp_path, monkeypatch):
     assert synced == [tmp_path]  # the rename too
 
 
+def test_every_durable_write_skips_a_planted_link_and_cleans_up_after_a_failed_check(tmp_path, monkeypatch):
+    """One helper for site files, keys, the scanner password, the sudo rule, units and staged DICOM."""
+    from hyperwheel import installer as inst
+    path, elsewhere = tmp_path / "site.toml", tmp_path / "elsewhere"
+    path.write_text("old\n")
+    (tmp_path / ".site.toml.new").symlink_to(elsewhere)  # never written through
+    inst.write_durably(path, "new\n", 0o600)
+    assert path.read_text() == "new\n" and mode(path) == 0o600 and not elsewhere.exists()
+
+    def refuse(tmp):
+        raise inst.InstallError("refused")
+    with pytest.raises(inst.InstallError):
+        inst.write_durably(path, "bad\n", prepare=refuse)
+    assert path.read_text() == "new\n" and not list(tmp_path.glob(".*.new"))
+
+    synced = []
+    monkeypatch.setattr(inst, "sync_folder", synced.append)
+    inst._atomic_link(tmp_path / "current", "releases/0.1.0")
+    assert synced == [tmp_path]  # a link's rename reaches the disk too
+
+
 def test_orthanc_settings_and_every_unit_are_written_durably(tmp_path, key, signers, pi, monkeypatch):
     """A rollback runs the old release's installer, so these are rewritten on a running Pi."""
     from hyperwheel import installer as inst
     written = []
     real = inst.write_durably
-    monkeypatch.setattr(inst, "write_durably", lambda path, text, mode=0o644: (written.append(path.name),
-                                                                                real(path, text, mode)))
+    monkeypatch.setattr(inst, "write_durably", lambda path, text, mode=0o644, **kw: (written.append(path.name),
+                                                                                      real(path, text, mode, **kw)))
     root, _ = pi
     (root / "etc/ssh/sshd_config.d").mkdir(parents=True)
     installer(make_release(tmp_path, key), signers, pi).install()

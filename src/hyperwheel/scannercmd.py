@@ -32,6 +32,7 @@ from . import reach
 from .config import SiteConfig
 from .keys import KeyMissing, KeyProblem, read_secret_json
 from .datasetscmd import Console, restart_service
+from .installer import write_durably
 from .rawpull import LoginRefused, ScannerError, SshScanner
 
 PASSWORD_FILE = Path("/etc/hyperwheel/scanner.json")
@@ -77,24 +78,7 @@ def save(path: Path, password: str) -> None:
     except (OSError, ValueError):
         data = {}
     data["password"] = password
-    tmp = path.with_name(f".{path.name}.new")
-    tmp.unlink(missing_ok=True)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    dir_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    write_durably(path, json.dumps(data) + "\n", 0o600)
 
 
 def _stored(path: Path) -> str | None:

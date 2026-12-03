@@ -499,10 +499,9 @@ def test_hotspot_routing_is_on_unless_the_site_file_turns_it_off(pi):
 
 def test_setup_syncs_each_folder_it_writes_into(pi, monkeypatch):
     """A power cut right after setup must not undo a rename: site.toml, routing.toml, the hotspot, the sudo rule."""
-    from hyperwheel import installer, sitesetup
+    from hyperwheel import installer
     synced = []
-    monkeypatch.setattr(sitesetup, "sync_folder", synced.append)
-    monkeypatch.setattr(installer, "sync_folder", synced.append)
+    monkeypatch.setattr(installer, "sync_folder", synced.append)  # setup writes through installer.write_durably
     typed = Scripted(answers=[*template_lines(), "yes", DM_PW, "no"], hidden=[SCANNER_PW])
     setup, _ = make(pi, typed)
     assert setup.main() == 0, typed.text

@@ -65,7 +65,7 @@ from .accounts import ADMIN_GROUP, Accounts
 from .adminpw import AdminError, AdminPassword
 from .config import ConfigError, Routing, SiteConfig, is_time_zone_name, load_routing, load_site
 from .installer import (DATA_MANAGER, SETUP_DONE, SETUP_PROGRESS, InstallError, Layout, is_set_up,
-                        sync_folder, write_sudo_rule)
+                        write_durably, write_sudo_rule)
 from .datasetscmd import Console
 from .rawpull import LoginRefused, ScannerError
 from .release import RETIRED_CHANNELS
@@ -405,21 +405,7 @@ class Setup:
     def write(self, path: Path, text: str, mode: int) -> None:
         """Write a file in one step (a power cut leaves the old one or the new one), owned by root."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.new")
-        tmp.unlink(missing_ok=True)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            os.chmod(tmp, mode)
-            self.chown(tmp)
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-        sync_folder(path.parent)  # the rename itself, so a power cut right after setup can't undo it
+        write_durably(path, text, mode, prepare=self.chown)
 
     # ---- 1. the site file ----
 

@@ -448,15 +448,7 @@ class Installer:
         return True
 
     def _write_secret(self, dest: Path, data: str | bytes, *, group: str = "root", mode: int = 0o600) -> None:
-        tmp = dest.with_name(f".{dest.name}.new")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data.encode() if isinstance(data, str) else data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
-        self.chown(tmp, "root", group)
-        os.replace(tmp, dest)
+        write_durably(dest, data, mode, prepare=lambda tmp: self.chown(tmp, "root", group))
 
     # ---- 7. switch, restart, check ----------------------------------------------------
 
@@ -590,34 +582,34 @@ def write_sudo_rule(layout: Layout, set_up: bool, run: Callable[..., str]) -> bo
     if path.is_file() and not path.is_symlink() and path.read_text() == text:
         return False
     folder.mkdir(parents=True, exist_ok=True)
-    tmp = folder / ".hyperwheel.new"  # sudo skips files with a dot in the name
-    tmp.unlink(missing_ok=True)
-    with open(tmp, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.chmod(0o440)
-    try:
-        run(["visudo", "-c", "-q", "-f", str(tmp)])
+    try:  # the temporary file is .hyperwheel.new, and sudo skips files with a dot in the name
+        write_durably(path, text, 0o440, prepare=lambda tmp: run(["visudo", "-c", "-q", "-f", str(tmp)]))
     except InstallError as e:
-        tmp.unlink(missing_ok=True)
         raise InstallError(f"the data-manager sudo rule didn't pass visudo's check, so sudo was left as it "
                            f"was ({e})") from None
-    os.replace(tmp, path)
-    sync_folder(folder)
     return True
 
 
-def write_durably(path: Path, text: str, mode: int = 0o644) -> None:
-    """Replace a file so that a power cut leaves the old one or the new one, never a half-written one:
-    a temporary file, synced, renamed into place, and the rename synced."""
+def write_durably(path: Path, data: str | bytes, mode: int = 0o644, *,
+                  prepare: Callable[[Path], object] | None = None) -> None:
+    """Replace a file so that a power cut leaves the old one or the new one, never a half-written one: a
+    temporary file (made with ``mode``, never through a symlink), synced, ``prepare(tmp)`` (an owner, a check),
+    renamed into place, and the rename synced. The temporary file is removed if anything fails."""
     tmp = path.with_name(f".{path.name}.new")
-    with open(tmp, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.chmod(mode)
-    os.replace(tmp, path)
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data.encode() if isinstance(data, str) else data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)  # the umask may have taken bits off
+        if prepare is not None:
+            prepare(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     sync_folder(path.parent)
 
 
@@ -636,6 +628,7 @@ def _atomic_link(link: Path, target: str) -> None:
         tmp.unlink()
     tmp.symlink_to(target)
     os.replace(tmp, link)
+    sync_folder(link.parent)
 
 
 # OE2 is for looking, downloading and uploading. These hide what deletes or changes anything, and what this Pi
