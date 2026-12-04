@@ -124,7 +124,7 @@ def _transfer(cards: list[dict], newest_done_at: float | None, now: float) -> di
             return None
         newest = cards[0]
         dicom = sum(x["on_grip"] for x in newest["series"])
-        return {"scanner": {"dicom": None, "rrdf": 0, "sending": False}, "batches": [], "pi": {"dicom": 0, "rrdf": 0},
+        return {"scanner": {"dicom": None, "rrdf": 0, "sending": False}, "pi": {"dicom": 0, "rrdf": 0},
                 "grip": {"dicom": dicom, "rrdf": len(newest["rrdf_files"])}, "in": False, "out": False,
                 "in_held": False, "out_held": False, "done": True, "bar": 1.0}
 
@@ -135,11 +135,9 @@ def _transfer(cards: list[dict], newest_done_at: float | None, now: float) -> di
     dicoms, rrdfs = [s["dicom"] for s in moving], [s["rrdf"] for s in moving if s["rrdf"]]
     rows = dicoms + rrdfs
     out = any(row["out"] for row in rows)
-    # "sending" while a scanner sends DICOM. "batches": DICOM sends that have all arrived, for the page to count
-    # over from Scanner to Pi once each (the page skips those it saw at its first draw).
+    # "sending" while a scanner sends DICOM.
     return {"scanner": {"dicom": None, "rrdf": total(rrdfs, "scanner") if rrdfs else 0,
                         "sending": any(row["in"] for row in dicoms)},
-            "batches": [c["batch"] for c in cards if c["strip"] and c["batch"]],
             "pi": {"dicom": total(dicoms, "pi"), "rrdf": total(rrdfs, "pi") if rrdfs else 0},
             "grip": {"dicom": total(dicoms, "grip"), "rrdf": total(rrdfs, "grip") if rrdfs else 0},
             "in": any(row["in"] for row in rows), "out": out,
@@ -390,6 +388,9 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         "general": general,
         "studies": cards,
         "transfer": _transfer(cards, newest_done_at, now),
+        # DICOM sends that have all arrived, for the page to count over from Scanner to Pi once each. Every
+        # session's, even with the transfer view hidden, so the page knows at its first draw what is old.
+        "batches": [c["batch"] for c in cards if c["batch"]],
         "keys": keys,
         "free_gb": round(free_gb, 1) if free_gb is not None else None,
         "upload_mb_s": speed.average_mb_s(store),
@@ -670,18 +671,19 @@ function showTransfer(show) {
 }
 // DICOM sends already counted over from Scanner to Pi, or already there at the first draw: each plays once.
 const played = new Set();
-let firstDraw = true, counting = null, shownPi = 0;
+let firstDraw = true, counting = null;
 function setText(id, text) { document.getElementById(id).textContent = text; }
-function transfer(t) {
+function transfer(t, batches) {
   showTransfer(!!t);
-  const fresh = t ? t.batches.filter(b => !played.has(b.key)) : [];
+  const fresh = batches.filter(b => !played.has(b.key));
   for (const b of fresh) played.add(b.key);
   const n = firstDraw ? 0 : fresh.reduce((sum, b) => sum + b.dicom, 0);
   firstDraw = false;
   if (counting) { counting.t = t; return; }  // the real counts follow once the count is over
   if (!t) return;
-  const from = shownPi;
   draw(t);
+  // From what was on the Pi before this send: the Pi may already show some of it, copied while it arrived.
+  const from = Math.max(0, (t.pi.dicom || 0) - n);
   if (n && !matchMedia("(prefers-reduced-motion: reduce)").matches) countOver(t, n, from);
 }
 // A send that has all arrived: its full count under Scanner, counted over to the Pi in 1.5 s.
@@ -703,7 +705,6 @@ function countOver(t, n, from) {
 }
 function draw(t) {
   const set = setText;
-  shownPi = t.pi.dicom || 0;
   set("t-sd", t.scanner.sending ? "sending\u2026" : "\u00a0");
   set("t-sr", counted(t.scanner.rrdf, "RRDF"));
   set("t-pd", counted(t.pi.dicom, "DICOM"));
@@ -763,7 +764,7 @@ function render(s) {
   const general = document.getElementById("general");
   general.replaceChildren();
   flags(general, s.general);
-  transfer(s.transfer);
+  transfer(s.transfer, s.batches);
 
   const studies = document.getElementById("studies");
   studies.replaceChildren();
