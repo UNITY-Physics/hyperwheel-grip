@@ -62,7 +62,8 @@ def test_states_an_operator_sees(env, scanner):
         "dicom": {"in": False, "in_held": False, "pi": 11, "out": True, "held": False, "grip": 0},
         "rrdf": {"scanner": None, "in": True, "in_held": False, "pi": 0, "out": False, "held": False, "grip": 0}}
     assert s["batches"] == [{"key": f"{card['id']}:{env.clock()}", "dicom": 11}]  # all arrived
-    assert s["transfer"] == {"scanner": {"dicom": None, "rrdf": None, "sending": False}, "pi": {"dicom": 11, "rrdf": 0},
+    assert card["state"] == "Transferring"
+    assert s["transfer"] == {"scanner": {"dicom": 0, "rrdf": None}, "pi": {"dicom": 11, "rrdf": 0},
                              "grip": {"dicom": 0, "rrdf": 0}, "in": True, "out": True, "in_held": False,
                              "out_held": False, "done": False, "bar": None}  # no bar before the first listing
 
@@ -82,6 +83,23 @@ def test_states_an_operator_sees(env, scanner):
     assert sum(x["on_grip"] for x in card["series"]) == 11 and len(card["rrdf_files"]) == 9
     assert s["keys"] == [{"project": PROJECT, "status": "Working", "ok": True}]
     assert env.store.study_by_uid(uid).state == "uploaded"
+
+
+def test_a_session_says_transferring_until_every_file_is_on_grip(env):
+    """Its DICOM all on GRIP while RRDF is still on the scanner: still Transferring. A hold keeps its own words."""
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.20", state="uploaded", project=PROJECT, study_date="20261027",
+                                study_time="132802", stable_at=env.clock(), raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="deleted", study_id=study.id, sop_uid="1.2.20.1")
+    f = env.store.add_file(kind="rrdf", name="x_rrdf_20261027_133000.h5", state="seen", study_id=None,
+                           scanner_folder=FOLDER, size=5)
+    assert snap(env)["studies"][0]["state"] == "Transferring"
+    env.store.update_file(f.id, study_id=study.id)
+    for state in ("pulled", "sending", "confirmed"):
+        env.store.move_file(f.id, state)
+    assert snap(env)["studies"][0]["state"] == "On GRIP"
+    env.store.add_study("1.2.21", state="held", project=PROJECT, study_date="20261028", study_time="090000")
+    assert snap(env)["studies"][0]["state"] == dashboard.HELD_TEXT
 
 
 def test_counts_say_receiving_until_they_mean_something(env):
@@ -431,20 +449,23 @@ def test_a_listing_that_is_due_holds_safe_to_switch_off(env, scanner):
 
 
 def test_show_sequences_lists_what_the_pi_recorded_even_after_local_deletion(env, scanner):
-    """DICOM by series (number, description, n/n on GRIP) and RRDF by the sequence part of its name. Not paired."""
+    """DICOM by series (number, description, n/n on GRIP) and RRDF by the sequence part of its name. Not paired.
+    The scanner's "-NOT FOR DIAGNOSTIC USE" ending is left out, and a sequence run twice shows each run's time."""
     from conftest import make_dicom
     from pydicom.uid import generate_uid
 
     from hyperwheel.organiser import Organiser
     from hyperwheel.rawpull import RawPuller
     uid, flair, t2 = generate_uid(), generate_uid(), generate_uid()
-    for series, number, description, acq in ((t2, 7, "T2 AXI Fast", "135907"), (flair, 3, "FLAIR ISO", "134807"),
+    for series, number, description, acq in ((t2, 7, "T2 AXI Fast-NOT FOR DIAGNOSTIC USE", "135907"),
+                                             (flair, 3, "FLAIR ISO", "134807"),
                                              (flair, 3, "FLAIR ISO", "134807")):
         _, data = make_dicom(uid, series, acq=acq, description=description, series_number=number)
         env.orthanc.receive(data)
     env.orthanc.stable(uid)
     Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).follow()
     raw(scanner, FOLDER, "fse_fast_t2_rrdf_20261027_135907.h5")
+    raw(scanner, FOLDER, "fse_fast_t2_rrdf_20261027_140215.h5")
     raw(scanner, FOLDER, "T2map_CALIPR_UNITY_v1100_beta1.user_rrdf_20261027_134807.h5")
     puller = RawPuller(env.store, env.site, scanner.connect, clock=env.clock, free_bytes=lambda p: 10 ** 12)
     puller.pull_once()
@@ -454,12 +475,14 @@ def test_show_sequences_lists_what_the_pi_recorded_even_after_local_deletion(env
     assert card["series"] == [{"number": "3", "description": "FLAIR ISO", "total": 2, "on_grip": 0},
                               {"number": "7", "description": "T2 AXI Fast", "total": 1, "on_grip": 0}]
     assert card["rrdf_files"] == [{"name": "T2map_CALIPR_UNITY_v1100_beta1.user", "on_grip": False},
-                                  {"name": "fse_fast_t2", "on_grip": False}]  # in scan order
+                                  {"name": "fse_fast_t2 · 13:59:07", "on_grip": False},
+                                  {"name": "fse_fast_t2 · 14:02:15", "on_grip": False}]  # in scan order
 
     env.uploader().run_once()
     assert not [p for p in env.site.staging_dir.rglob("*") if p.is_file()]  # local copies deleted
     card = snap(env)["studies"][0]
     assert [(x["number"], x["on_grip"], x["total"]) for x in card["series"]] == [("3", 2, 2), ("7", 1, 1)]
+    assert card["series"][1]["description"] == "T2 AXI Fast"
     assert all(x["on_grip"] for x in card["rrdf_files"])
     assert PATIENT_ID not in json.dumps({k: card[k] for k in ("series", "rrdf_files")})
 
@@ -494,7 +517,7 @@ def test_the_transfer_view_moves_only_where_files_move_and_turns_amber_where_the
         return t["in"], t["in_held"], t["out"], t["out_held"]
 
     t = snap(env)["transfer"]
-    assert (t["scanner"], t["pi"], t["grip"]) == ({"dicom": None, "rrdf": 1, "sending": False}, {"dicom": 1, "rrdf": 0},
+    assert (t["scanner"], t["pi"], t["grip"]) == ({"dicom": 0, "rrdf": 1}, {"dicom": 1, "rrdf": 0},
                                                   {"dicom": 1, "rrdf": 0})
     assert lines() == (True, False, True, False)
     assert lines(clock_synced=False) == (True, False, False, False)  # uploads wait, nothing is held
@@ -532,7 +555,7 @@ def test_the_bar_counts_bytes_and_waits_for_the_first_listing(env):
                        scanner_folder=FOLDER, size=800)
     t = snap(env)["transfer"]
     assert t["bar"] == pytest.approx(0.1)  # 1 of 3 files, but 100 of 1000 bytes
-    assert 'document.getElementById("t-progress").hidden = t.bar === null;' in dashboard.SCRIPT
+    assert 'set("t-sum", t.bar === null ? "" : onGrip + " of " + total + " files on GRIP");' in dashboard.SCRIPT
 
 
 def test_the_finished_view_stays_a_minute_then_fades_and_a_new_session_brings_it_back(env):
@@ -560,7 +583,9 @@ def test_one_transfer_view_updated_in_place_and_still_under_reduced_motion():
     assert page.count('id="transfer"') == 1 and "strip(" not in script  # one view for the Pi, none per session
     body = script[script.index("function transfer(t"):script.index("// Sessions whose")]
     assert "createElement" not in body and "replaceChildren" not in body  # numbers change, the lines don't restart
-    assert "@media (prefers-reduced-motion: reduce) { .transfer .flow.on { animation:none; } }" in page
+    # The dots move by script (Safari on an iPad didn't run the CSS animation), and stand still under reduced motion.
+    assert "animation" not in page and "requestAnimationFrame(flow)" in script
+    assert 'if (!moving || matchMedia("(prefers-reduced-motion: reduce)").matches) { flowing = false; return; }' in script
     assert "http" not in page.split("<body>")[1]  # nothing loaded from the internet
 
 
@@ -586,9 +611,9 @@ def test_a_page_opened_on_0_1_26_keeps_working_and_later_pages_reload_on_a_new_r
 
 
 
-def test_dicom_still_arriving_says_sending_and_each_finished_send_counts_over_once(env):
-    """While a send arrives, Scanner says "sending…". Once it has all arrived, the page counts its own files over
-    to the Pi once: a second send of the exam plays again, for its new files only."""
+def test_dicom_still_arriving_is_unknown_on_the_scanner_and_each_finished_send_counts_over_once(env):
+    """While a send arrives, the scanner's DICOM count isn't known (a dash). Once it has all arrived, the page counts
+    its own files over to the Pi once: a second send of the exam plays again, for its new files only."""
     from conftest import make_dicom
     from pydicom.uid import generate_uid
 
@@ -600,14 +625,14 @@ def test_dicom_still_arriving_says_sending_and_each_finished_send_counts_over_on
     organiser.follow()
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     s = snap(env)
-    assert s["transfer"]["scanner"]["sending"] and s["batches"] == []
+    assert s["transfer"]["scanner"]["dicom"] is None and s["batches"] == []
 
     env.orthanc.stable(uid)
     env.advance(1)
     organiser.follow()
     study = env.store.study_by_uid(uid)
     s = snap(env)
-    assert not s["transfer"]["scanner"]["sending"]
+    assert s["transfer"]["scanner"]["dicom"] == 0
     assert s["batches"] == [{"key": f"{study.id}:{study.stable_at}", "dicom": 3}]
     first = s["batches"][0]["key"]
     env.uploader().run_once()
@@ -620,7 +645,7 @@ def test_dicom_still_arriving_says_sending_and_each_finished_send_counts_over_on
         env.orthanc.receive(make_dicom(uid, series)[1])
     organiser.follow()
     s = snap(env)
-    assert s["transfer"]["scanner"]["sending"] and s["batches"] == []
+    assert s["transfer"]["scanner"]["dicom"] is None and s["batches"] == []
     env.orthanc.stable(uid)
     env.advance(1)
     organiser.follow()

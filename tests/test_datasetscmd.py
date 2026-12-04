@@ -897,3 +897,21 @@ def test_a_failing_raw_data_fetch_also_needs_go_on(pi, env):
     env.store.raise_flag("RAW_LOGIN_REFUSED", "The scanner refused the RRDF login.", level="alert")
     typed = Scripted(answers=["1", PROJECT, ""])
     assert pi.run("remove", typed) == 1 and "check the scanner for RRDF of 1" in typed.text
+
+
+@pytest.mark.parametrize("typed,saved", [
+    ("Sandbox d\x08*dev-only*", "Sandbox *dev-only*"),  # ^H, as some connections send it
+    ("sandbos\x7fx", "sandbox"),  # DEL, the other Backspace
+    ("\x08\x08ab\x08\x08\x08c", "c"),  # more Backspaces than characters
+    ("site_a/sandbox", "site_a/sandbox"),
+])
+def test_every_prompt_takes_backspace_as_erasing(monkeypatch, typed, saved):
+    """datasets, scanner password and setup all ask through the default Console."""
+    import getpass
+
+    from hyperwheel import datasetscmd
+    monkeypatch.setattr("builtins.input", lambda prompt="": typed)
+    monkeypatch.setattr(getpass, "getpass", lambda prompt="": typed)
+    console = datasetscmd.Console()
+    assert console.ask("Scanner login: ") == saved and console.ask_hidden("Password: ") == saved
+    assert hasattr(datasetscmd, "readline")  # line editing for input() on the Pi's terminal

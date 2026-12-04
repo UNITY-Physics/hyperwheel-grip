@@ -21,6 +21,7 @@ import shutil
 import logging
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,15 +37,8 @@ log = logging.getLogger("hyperwheel.dashboard")
 
 HEARTBEAT = "service_heartbeat"
 _HIDDEN = ("unrouted", "purged", "archived")
-_STATE_TEXT = {
-    "receiving": "Receiving images",
-    "stable": "Checking",
-    "checking": "Checking",
-    "held": "Held for a check. Ask your Hyperwheel admin.",
-    "ready": "Waiting to upload",
-    "uploading": "Uploading",
-    "uploaded": "On GRIP",
-}
+# A session says "Transferring" until every one of its files is on GRIP. Only a problem has its own words.
+HELD_TEXT = "Held for a check. Ask your Hyperwheel admin."
 KEY_TEXT = {
     "working": "Working",
     "rejected": "Rejected by GRIP (wrong, disabled or expired)",
@@ -124,7 +118,7 @@ def _transfer(cards: list[dict], newest_done_at: float | None, now: float) -> di
             return None
         newest = cards[0]
         dicom = sum(x["on_grip"] for x in newest["series"])
-        return {"scanner": {"dicom": None, "rrdf": 0, "sending": False}, "pi": {"dicom": 0, "rrdf": 0},
+        return {"scanner": {"dicom": 0, "rrdf": 0}, "pi": {"dicom": 0, "rrdf": 0},
                 "grip": {"dicom": dicom, "rrdf": len(newest["rrdf_files"])}, "in": False, "out": False,
                 "in_held": False, "out_held": False, "done": True, "bar": 1.0}
 
@@ -135,9 +129,9 @@ def _transfer(cards: list[dict], newest_done_at: float | None, now: float) -> di
     dicoms, rrdfs = [s["dicom"] for s in moving], [s["rrdf"] for s in moving if s["rrdf"]]
     rows = dicoms + rrdfs
     out = any(row["out"] for row in rows)
-    # "sending" while a scanner sends DICOM.
-    return {"scanner": {"dicom": None, "rrdf": total(rrdfs, "scanner") if rrdfs else 0,
-                        "sending": any(row["in"] for row in dicoms)},
+    # The scanner's DICOM isn't known while a send arrives (the Pi counts only what it has), and is 0 after.
+    arriving = any(row["in"] or row["in_held"] for row in dicoms)
+    return {"scanner": {"dicom": None if arriving else 0, "rrdf": total(rrdfs, "scanner") if rrdfs else 0},
             "pi": {"dicom": total(dicoms, "pi"), "rrdf": total(rrdfs, "pi") if rrdfs else 0},
             "grip": {"dicom": total(dicoms, "grip"), "rrdf": total(rrdfs, "grip") if rrdfs else 0},
             "in": any(row["in"] for row in rows), "out": out,
@@ -169,6 +163,7 @@ def _old_counts(state: str, dicom: list, rrdf: list, raw_pending: bool) -> dict:
 
 
 _RRDF_NAME = re.compile(r"^(.*)_rrdf_(\d{8}_\d{6})\.h5$")
+_NOT_DIAGNOSTIC = re.compile(r"\s*-\s*NOT FOR DIAGNOSTIC USE\s*$", re.IGNORECASE)
 
 
 def _sequences(dicom: list, rrdf: list) -> tuple[list[dict], list[dict]]:
@@ -182,13 +177,18 @@ def _sequences(dicom: list, rrdf: list) -> tuple[list[dict], list[dict]]:
         number = next((f.series_number.strip() for f in files if f.series_number), "")
         started = min((f.acquisition_time for f in files if f.acquisition_time), default="")
         series.append(((int(number) if number.isdecimal() else float("inf"), started),
-                       {"number": number, "description": files[0].series_description or "",
+                       {"number": number, "description": _NOT_DIAGNOSTIC.sub("", files[0].series_description or ""),
                         "total": len(files), "on_grip": _on_grip(files)}))
     files = []
     for f in rrdf:
         m = _RRDF_NAME.match(f.name)
         files.append(((m.group(2) if m else "", f.name),
                       {"name": m.group(1) if m else f.name, "on_grip": f.state in ("confirmed", "deleted")}))
+    # A sequence run more than once: its runs told apart by the time in their names.
+    names = Counter(r["name"] for _, r in files)
+    for (run, _), r in files:
+        if run and names[r["name"]] > 1:
+            r["name"] += f" · {run[9:11]}:{run[11:13]}:{run[13:15]}"
     return [s for _, s in sorted(series, key=lambda x: x[0])], [r for _, r in sorted(files, key=lambda x: x[0])]
 
 
@@ -286,7 +286,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             "session": _label(s.study_date, s.study_time),
             "project": project or "",
             "patient_id": s.patient_id if s.patient_id is not None else "",
-            "state": _STATE_TEXT.get(s.state, s.state),
+            "state": HELD_TEXT if s.state == "held" else "Transferring" if strip else "On GRIP",
             "strip": strip,
             "batch": batch,
             "flags": [{"level": f.level, "text": f.detail} for f in flags],
@@ -547,24 +547,24 @@ PAGE = """<!doctype html>
   .meta { color:var(--sub); font-size:15px; }
   .twrap { overflow:hidden; transition:height .5s ease, opacity .5s ease; }
   @media (prefers-reduced-motion: reduce) { .twrap { transition:none; } }
-  .transfer { padding-top:16px; max-width:440px; }
-  .transfer svg { display:block; width:100%; }
+  .transfer { padding-top:18px; max-width:420px; margin:0 auto; }
+  .transfer svg { display:block; width:100%; grid-column:2 / 5; }
   .transfer .leg { stroke:#d3d1c7; stroke-width:2; fill:none; }
   .transfer .leg.held { stroke:#ef9f27; }
-  .transfer .flow { stroke:#378add; stroke-width:2.5; fill:none; stroke-linecap:round; stroke-dasharray:0 12;
+  .transfer .flow { stroke:#378add; stroke-width:2.6; fill:none; stroke-linecap:round; stroke-dasharray:0 12;
                     opacity:0; }
-  .transfer .flow.on { opacity:1; animation:flow .8s linear infinite; }
-  @keyframes flow { to { stroke-dashoffset:-12; } }
-  @media (prefers-reduced-motion: reduce) { .transfer .flow.on { animation:none; } }
+  .transfer .flow.on { opacity:1; }
   .transfer .ic { fill:none; stroke:#5f5e5a; stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round; }
-  .transfer .tick { stroke:#3b6d11; stroke-width:2.2; }
-  .tname { color:var(--sub); font-size:13px; }
-  .tcounts { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); text-align:center; font-size:14px;
-             line-height:1.6; font-variant-numeric:tabular-nums; }
-  .tbar { margin-top:12px; height:6px; border-radius:3px; background:var(--line); overflow:hidden; }
+  .transfer .tick { stroke:#3b6d11; stroke-width:2; }
+  .tgrid { display:grid; grid-template-columns:56px repeat(3, minmax(0, 1fr)); align-items:center; }
+  .tgrid > div { text-align:center; font-size:14px; padding:3px 0; font-variant-numeric:tabular-nums; }
+  .tgrid > div.tlab, .thead > div { font-size:12px; color:var(--sub); }
+  .tgrid > div.tlab { text-align:left; }
+  .trow { border-top:1px solid var(--line); } .trow.last { border-bottom:1px solid var(--line); }
+  .tbar { margin-top:12px; height:5px; border-radius:3px; background:var(--line); overflow:hidden; }
   .tbar > div { height:100%; width:0; background:#378add; border-radius:3px; transition:width .4s; }
   .tbar > div.done { background:#639922; }
-  .tsum { margin-top:6px; font-size:13px; color:var(--sub); }
+  .tsum { margin-top:6px; font-size:12px; color:var(--sub); text-align:right; min-height:1.4em; }
   details.seq { margin-top:10px; }
   details.seq > summary { cursor:pointer; color:var(--blue); font-weight:600; font-size:15px; padding:8px 0; }
   .seq-lists { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:8px 24px; }
@@ -587,29 +587,27 @@ PAGE = """<!doctype html>
     <p class="sub" id="subline"></p>
     <div id="safe" class="safe" hidden></div>
     <div id="transfer" class="twrap" hidden><div class="transfer">
-      <svg viewBox="0 0 400 72" aria-hidden="true">
-        <line id="leg-in" class="leg" x1="95" y1="38" x2="172" y2="38"/>
-        <line id="leg-out" class="leg" x1="228" y1="38" x2="299" y2="38"/>
-        <line id="flow-in" class="flow" x1="95" y1="38" x2="172" y2="38"/>
-        <line id="flow-out" class="flow" x1="228" y1="38" x2="299" y2="38"/>
-        <g class="ic" transform="translate(3 0)"><rect x="44" y="12" width="40" height="6" rx="3"/><rect x="44" y="34" width="40" height="6" rx="3"/>
-          <path d="M48 18v16"/><path d="M58 34a6 6 0 0 1 12 0"/><rect x="50" y="44" width="28" height="18" rx="5"/>
-          <circle cx="54" cy="66" r="2"/><circle cx="74" cy="66" r="2"/></g>
-        <g class="ic"><rect x="180" y="26" width="40" height="26" rx="4"/><path d="M212 31h5M212 37h5M212 43h5"/>
-          <circle cx="187" cy="46" r="2" fill="#97c459" stroke="none"/></g>
-        <g class="ic" transform="translate(-9 0)"><path d="M322 52h40a10 10 0 0 0 0-20 14 14 0 0 0-27-4 10 10 0 0 0-13 24z"/>
-          <path id="t-arrow" d="M342 46v-12m-5 5l5-5 5 5"/>
-          <path id="t-tick" class="tick" d="M335 41l5 5 10-10" opacity="0"/></g>
-      </svg>
-      <div class="tcounts">
-        <div><div class="tname">Scanner</div><div id="t-sd">&nbsp;</div><div id="t-sr"></div></div>
-        <div><div class="tname">Pi</div><div id="t-pd"></div><div id="t-pr"></div></div>
-        <div><div class="tname">GRIP</div><div id="t-gd"></div><div id="t-gr"></div></div>
+      <div class="tgrid"><div></div>
+        <svg viewBox="0 0 300 56" aria-hidden="true">
+          <line id="leg-in" class="leg" x1="72" y1="28" x2="128" y2="28"/>
+          <line id="leg-out" class="leg" x1="172" y1="28" x2="228" y2="28"/>
+          <line id="flow-in" class="flow" x1="72" y1="28" x2="128" y2="28"/>
+          <line id="flow-out" class="flow" x1="172" y1="28" x2="228" y2="28"/>
+          <g class="ic"><rect x="32" y="6" width="36" height="5" rx="2.5"/><rect x="32" y="24" width="36" height="5" rx="2.5"/>
+            <path d="M36 11v13"/><path d="M45 24a5 5 0 0 1 10 0"/><rect x="38" y="33" width="24" height="14" rx="4"/>
+            <circle cx="42" cy="50" r="1.8"/><circle cx="58" cy="50" r="1.8"/></g>
+          <g class="ic"><rect x="132" y="16" width="36" height="24" rx="4"/><path d="M161 21h4M161 27h4M161 33h4"/>
+            <circle cx="138" cy="34" r="1.8" fill="#97c459" stroke="none"/></g>
+          <g class="ic"><path d="M236 40h34a9 9 0 0 0 0-18 12 12 0 0 0-23-3 8.5 8.5 0 0 0-11 21z"/>
+            <path id="t-arrow" d="M253 35v-11m-4.5 4.5l4.5-4.5 4.5 4.5"/>
+            <path id="t-tick" class="tick" d="M247 30l4.5 4.5 9-9" opacity="0"/></g>
+        </svg>
       </div>
-      <div id="t-progress">
-        <div class="tbar"><div id="t-bar"></div></div>
-        <div class="tsum" id="t-sum"></div>
-      </div>
+      <div class="tgrid thead"><div></div><div>Scanner</div><div>Pi</div><div>GRIP</div></div>
+      <div class="tgrid trow"><div class="tlab">DICOM</div><div id="t-sd"></div><div id="t-pd"></div><div id="t-gd"></div></div>
+      <div class="tgrid trow last"><div class="tlab">RRDF</div><div id="t-sr"></div><div id="t-pr"></div><div id="t-gr"></div></div>
+      <div class="tbar"><div id="t-bar"></div></div>
+      <div class="tsum" id="t-sum"></div>
     </div></div>
     <div id="general"></div>
   </section>
@@ -638,9 +636,9 @@ function flags(parent, list) {
   for (const f of list) parent.appendChild(el("div", "flag " + f.level, f.text));
 }
 // The one transfer view: built once in the page, so the refresh changes only numbers and classes and a moving
-// line never starts over.
-function counted(n, kind) {
-  return (n === null ? "\u2026" : n) + " " + kind;
+// line never starts over. A number the Pi doesn't know yet shows as a dash.
+function num(n) {
+  return n === null ? "\u2013" : String(n);
 }
 // Fades and collapses (or fades in and grows) over half a second, so the sessions below glide. Under reduced
 // motion, or at the first draw, it just appears or disappears.
@@ -692,8 +690,8 @@ function countOver(t, n, from) {
   const start = performance.now();
   const step = now => {
     const moved = Math.round(n * Math.min(1, (now - start) / 1500));
-    setText("t-sd", (n - moved) + " DICOM");
-    setText("t-pd", (from + moved) + " DICOM");
+    setText("t-sd", String(n - moved));
+    setText("t-pd", String(from + moved));
     if (moved < n) return requestAnimationFrame(step);
     setTimeout(() => {  // the 0 stays a moment, then the real counts
       const latest = counting.t;
@@ -703,29 +701,41 @@ function countOver(t, n, from) {
   };
   step(start);  // at once: the real counts never show first
 }
+// The dots move by script, not by a CSS animation, which Safari on an iPad didn't run. They stand still under
+// reduced motion, and the loop stops while no line is moving.
+let flowing = false;
+function flow(now) {
+  const moving = document.querySelector(".flow.on");
+  if (!moving || matchMedia("(prefers-reduced-motion: reduce)").matches) { flowing = false; return; }
+  const offset = String(-(now / 800 * 12 % 12));
+  for (const id of ["flow-in", "flow-out"]) document.getElementById(id).style.strokeDashoffset = offset;
+  requestAnimationFrame(flow);
+}
 function draw(t) {
   const set = setText;
-  set("t-sd", t.scanner.sending ? "sending\u2026" : "\u00a0");
-  set("t-sr", counted(t.scanner.rrdf, "RRDF"));
-  set("t-pd", counted(t.pi.dicom, "DICOM"));
-  set("t-pr", counted(t.pi.rrdf, "RRDF"));
-  set("t-gd", counted(t.grip.dicom, "DICOM"));
-  set("t-gr", counted(t.grip.rrdf, "RRDF"));
+  set("t-sd", num(t.scanner.dicom));
+  set("t-pd", num(t.pi.dicom));
+  set("t-gd", num(t.grip.dicom));
+  // Before a session's folder is listed, nothing of its RRDF is known.
+  const unlisted = t.scanner.rrdf === null;
+  set("t-sr", num(t.scanner.rrdf));
+  set("t-pr", unlisted && !t.pi.rrdf ? "\u2013" : num(t.pi.rrdf));
+  set("t-gr", unlisted && !t.grip.rrdf ? "\u2013" : num(t.grip.rrdf));
   document.getElementById("flow-in").classList.toggle("on", t.in);
   document.getElementById("flow-out").classList.toggle("on", t.out);
   document.getElementById("leg-in").classList.toggle("held", t.in_held);
   document.getElementById("leg-out").classList.toggle("held", t.out_held);
+  if (!flowing && (t.in || t.out)) { flowing = true; requestAnimationFrame(flow); }
   const total = (t.scanner.rrdf || 0) + (t.pi.dicom || 0) + (t.pi.rrdf || 0) + (t.grip.dicom || 0) +
                 (t.grip.rrdf || 0);
   const onGrip = (t.grip.dicom || 0) + (t.grip.rrdf || 0);
   const bar = document.getElementById("t-bar");
   // By bytes, and only once every count is known, so it never jumps back.
-  document.getElementById("t-progress").hidden = t.bar === null;
   bar.style.width = (t.bar || 0) * 100 + "%";
   bar.classList.toggle("done", t.done);
   document.getElementById("t-arrow").setAttribute("opacity", t.done ? "0" : "1");
   document.getElementById("t-tick").setAttribute("opacity", t.done ? "1" : "0");
-  set("t-sum", onGrip + " of " + total + " files on GRIP");
+  set("t-sum", t.bar === null ? "" : onGrip + " of " + total + " files on GRIP");
 }
 // Sessions whose "Show sequences" is open: the page is redrawn every 5 s, and an open list stays open.
 const openLists = new Set();
