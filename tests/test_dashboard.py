@@ -561,3 +561,25 @@ def test_one_transfer_view_updated_in_place_and_still_under_reduced_motion():
     assert "createElement" not in body and "replaceChildren" not in body  # numbers change, the lines don't restart
     assert "@media (prefers-reduced-motion: reduce) { .transfer .flow.on { animation:none; } }" in page
     assert "http" not in page.split("<body>")[1]  # nothing loaded from the internet
+
+
+def test_a_page_opened_on_0_1_26_keeps_working_and_later_pages_reload_on_a_new_release(env):
+    """0.1.26's page reads these fields and has no reload, so they stay for one release. Later pages reload."""
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.9", state="uploading", project=PROJECT, raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="deleted", study_id=study.id, sop_uid="1.2.9.1")
+    env.store.add_file(kind="dicom", name="b.dcm", state="staged", study_id=study.id, sop_uid="1.2.9.2")
+    s = snap(env)
+    for field in ("headline", "subline", "badge", "badge_style", "safe_to_switch_off", "general", "keys",
+                  "site", "updated", "free_gb", "upload_mb_s"):
+        assert field in s
+    assert {"text", "ok", "problem"} <= s["connect"].keys()
+    card = s["studies"][0]
+    assert {"session", "project", "state", "patient_id", "flags"} <= card.keys()
+    assert card["dicom"] == {"total": 2, "on_grip": 1, "text": "DICOM 1/2 on GRIP"}
+    assert card["raw"] == {"total": 0, "on_grip": 0, "still_fetching": False, "text": "No RRDF"}
+
+    from hyperwheel import __version__
+    assert s["version"] == __version__
+    assert "if (version && s.version !== version) return location.reload();" in dashboard.SCRIPT
+

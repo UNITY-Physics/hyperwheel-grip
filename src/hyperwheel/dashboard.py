@@ -25,7 +25,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import connect, hostkeys, reach, speed
+from . import __version__, connect, hostkeys, reach, speed
 from .config import DashboardSettings, Routing, SiteConfig
 from .ids import login_from_operators_name
 from .organiser import STUCK_S
@@ -154,6 +154,18 @@ def _bar(strips: list[dict]) -> float | None:
     return on_grip / total if total else None
 
 
+def _old_counts(state: str, dicom: list, rrdf: list, raw_pending: bool) -> dict:
+    """The count pills of an Upload Monitor page opened before 0.1.28, so it keeps working across the update."""
+    arriving = state in ("receiving", "stable", "checking")
+    dicom_text = "DICOM receiving" if arriving and not dicom else f"DICOM {_on_grip(dicom)}/{len(dicom)} on GRIP"
+    if not rrdf:
+        raw_text = "RRDF still to come" if arriving or raw_pending else "No RRDF"
+    else:
+        raw_text = f"RRDF {_on_grip(rrdf)}/{len(rrdf)} on GRIP" + (" (still fetching)" if raw_pending else "")
+    return {"dicom": {"total": len(dicom), "on_grip": _on_grip(dicom), "text": dicom_text},
+            "raw": {"total": len(rrdf), "on_grip": _on_grip(rrdf), "still_fetching": raw_pending, "text": raw_text}}
+
+
 _RRDF_NAME = re.compile(r"^(.*)_rrdf_(\d{8}_\d{6})\.h5$")
 
 
@@ -272,6 +284,8 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             "flags": [{"level": f.level, "text": f.detail} for f in flags],
             "series": series,
             "rrdf_files": rrdf_files,
+            # shortcut: kept for pages opened on 0.1.26, which have no reload. Remove in the release after 0.1.28.
+            **_old_counts(s.state, dicom, rrdf, raw_pending),
         })
 
     # Files that can still upload by themselves. Those of a session held for a check wait for a person, like a
@@ -353,6 +367,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
     connect_result, connect_text = connect.describe(connect_state(), now, set_up=True)
     return {
         "site": site.site,
+        "version": __version__,
         "headline": headline,
         "connect": {"ok": connect_result == connect.OK, "problem": connect_result == connect.PROBLEM,
                     "text": connect_text},
@@ -738,10 +753,15 @@ function render(s) {
     s.site + " · updated " + s.updated + (s.free_gb !== null ? " · " + s.free_gb + " GB free" : "") +
     (s.upload_mb_s != null ? " · \u2191 " + s.upload_mb_s + " MB/s" : "");
 }
+let version = null;
 async function refresh() {
   try {
     const r = await fetch("/api/status", {cache: "no-store"});
-    if (r.ok) render(await r.json());
+    if (!r.ok) return;
+    const s = await r.json();
+    if (version && s.version !== version) return location.reload();  // a new release: load its page
+    version = s.version;
+    render(s);
   } catch (e) {
     document.getElementById("headline").textContent = "Can't reach the Pi";
   }
