@@ -124,7 +124,7 @@ def _transfer(cards: list[dict], newest_done_at: float | None, now: float) -> di
             return None
         newest = cards[0]
         dicom = sum(x["on_grip"] for x in newest["series"])
-        return {"scanner": {"dicom": None, "rrdf": 0}, "pi": {"dicom": 0, "rrdf": 0},
+        return {"scanner": {"dicom": None, "rrdf": 0, "sending": False}, "pi": {"dicom": 0, "rrdf": 0},
                 "grip": {"dicom": dicom, "rrdf": len(newest["rrdf_files"])}, "in": False, "out": False,
                 "in_held": False, "out_held": False, "done": True, "bar": 1.0}
 
@@ -135,7 +135,9 @@ def _transfer(cards: list[dict], newest_done_at: float | None, now: float) -> di
     dicoms, rrdfs = [s["dicom"] for s in moving], [s["rrdf"] for s in moving if s["rrdf"]]
     rows = dicoms + rrdfs
     out = any(row["out"] for row in rows)
-    return {"scanner": {"dicom": None, "rrdf": total(rrdfs, "scanner") if rrdfs else 0},
+    # "sending" while a scanner sends DICOM.
+    return {"scanner": {"dicom": None, "rrdf": total(rrdfs, "scanner") if rrdfs else 0,
+                        "sending": any(row["in"] for row in dicoms)},
             "pi": {"dicom": total(dicoms, "pi"), "rrdf": total(rrdfs, "pi") if rrdfs else 0},
             "grip": {"dicom": total(dicoms, "grip"), "rrdf": total(rrdfs, "grip") if rrdfs else 0},
             "in": any(row["in"] for row in rows), "out": out,
@@ -272,6 +274,11 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         strip = _strip(s.state, dicom, rrdf, waiting, raw_pending, receiving_ok=receiving_ok,
                        fetching_ok=fetching_ok, offline=offline, key_blocked=bool(key and key[0] in _KEY_BLOCKED))
         series, rrdf_files = _sequences(dicom, rrdf)
+        # The DICOM of the latest send, once it has all arrived: its files are staged right after stable_at is set.
+        batch = None
+        if s.stable_at is not None and s.state not in ("receiving", "stable"):
+            if n := sum(f.created_at >= s.stable_at for f in dicom):
+                batch = {"key": f"{s.id}:{s.stable_at}", "dicom": n}
         if not cards:
             newest_done_at = max((f.updated_at for f in files), default=s.updated_at)
         cards.append({
@@ -281,6 +288,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             "patient_id": s.patient_id if s.patient_id is not None else "",
             "state": _STATE_TEXT.get(s.state, s.state),
             "strip": strip,
+            "batch": batch,
             "flags": [{"level": f.level, "text": f.detail} for f in flags],
             "series": series,
             "rrdf_files": rrdf_files,
@@ -380,6 +388,9 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         "general": general,
         "studies": cards,
         "transfer": _transfer(cards, newest_done_at, now),
+        # DICOM sends that have all arrived, for the page to count over from Scanner to Pi once each. Every
+        # session's, even with the transfer view hidden, so the page knows at its first draw what is old.
+        "batches": [c["batch"] for c in cards if c["batch"]],
         "keys": keys,
         "free_gb": round(free_gb, 1) if free_gb is not None else None,
         "upload_mb_s": speed.average_mb_s(store),
@@ -591,7 +602,7 @@ PAGE = """<!doctype html>
           <path id="t-tick" class="tick" d="M335 41l5 5 10-10" opacity="0"/></g>
       </svg>
       <div class="tcounts">
-        <div><div class="tname">Scanner</div><div>&nbsp;</div><div id="t-sr"></div></div>
+        <div><div class="tname">Scanner</div><div id="t-sd">&nbsp;</div><div id="t-sr"></div></div>
         <div><div class="tname">Pi</div><div id="t-pd"></div><div id="t-pr"></div></div>
         <div><div class="tname">GRIP</div><div id="t-gd"></div><div id="t-gr"></div></div>
       </div>
@@ -658,10 +669,43 @@ function showTransfer(show) {
     if (!show) box.hidden = true;
   });
 }
-function transfer(t) {
+// DICOM sends already counted over from Scanner to Pi, or already there at the first draw: each plays once.
+const played = new Set();
+let firstDraw = true, counting = null;
+function setText(id, text) { document.getElementById(id).textContent = text; }
+function transfer(t, batches) {
   showTransfer(!!t);
+  const fresh = batches.filter(b => !played.has(b.key));
+  for (const b of fresh) played.add(b.key);
+  const n = firstDraw ? 0 : fresh.reduce((sum, b) => sum + b.dicom, 0);
+  firstDraw = false;
+  if (counting) { counting.t = t; return; }  // the real counts follow once the count is over
   if (!t) return;
-  const set = (id, text) => { document.getElementById(id).textContent = text; };
+  draw(t);
+  // From what was on the Pi before this send: the Pi may already show some of it, copied while it arrived.
+  const from = Math.max(0, (t.pi.dicom || 0) - n);
+  if (n && !matchMedia("(prefers-reduced-motion: reduce)").matches) countOver(t, n, from);
+}
+// A send that has all arrived: its full count under Scanner, counted over to the Pi in 1.5 s.
+function countOver(t, n, from) {
+  counting = {t};
+  const start = performance.now();
+  const step = now => {
+    const moved = Math.round(n * Math.min(1, (now - start) / 1500));
+    setText("t-sd", (n - moved) + " DICOM");
+    setText("t-pd", (from + moved) + " DICOM");
+    if (moved < n) return requestAnimationFrame(step);
+    setTimeout(() => {  // the 0 stays a moment, then the real counts
+      const latest = counting.t;
+      counting = null;
+      if (latest) draw(latest);
+    }, 500);
+  };
+  step(start);  // at once: the real counts never show first
+}
+function draw(t) {
+  const set = setText;
+  set("t-sd", t.scanner.sending ? "sending\u2026" : "\u00a0");
   set("t-sr", counted(t.scanner.rrdf, "RRDF"));
   set("t-pd", counted(t.pi.dicom, "DICOM"));
   set("t-pr", counted(t.pi.rrdf, "RRDF"));
@@ -720,7 +764,7 @@ function render(s) {
   const general = document.getElementById("general");
   general.replaceChildren();
   flags(general, s.general);
-  transfer(s.transfer);
+  transfer(s.transfer, s.batches);
 
   const studies = document.getElementById("studies");
   studies.replaceChildren();

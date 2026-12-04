@@ -61,7 +61,8 @@ def test_states_an_operator_sees(env, scanner):
     assert {k: v for k, v in card["strip"].items() if k != "bytes"} == {
         "dicom": {"in": False, "in_held": False, "pi": 11, "out": True, "held": False, "grip": 0},
         "rrdf": {"scanner": None, "in": True, "in_held": False, "pi": 0, "out": False, "held": False, "grip": 0}}
-    assert s["transfer"] == {"scanner": {"dicom": None, "rrdf": None}, "pi": {"dicom": 11, "rrdf": 0},
+    assert s["batches"] == [{"key": f"{card['id']}:{env.clock()}", "dicom": 11}]  # all arrived
+    assert s["transfer"] == {"scanner": {"dicom": None, "rrdf": None, "sending": False}, "pi": {"dicom": 11, "rrdf": 0},
                              "grip": {"dicom": 0, "rrdf": 0}, "in": True, "out": True, "in_held": False,
                              "out_held": False, "done": False, "bar": None}  # no bar before the first listing
 
@@ -493,7 +494,7 @@ def test_the_transfer_view_moves_only_where_files_move_and_turns_amber_where_the
         return t["in"], t["in_held"], t["out"], t["out_held"]
 
     t = snap(env)["transfer"]
-    assert (t["scanner"], t["pi"], t["grip"]) == ({"dicom": None, "rrdf": 1}, {"dicom": 1, "rrdf": 0},
+    assert (t["scanner"], t["pi"], t["grip"]) == ({"dicom": None, "rrdf": 1, "sending": False}, {"dicom": 1, "rrdf": 0},
                                                   {"dicom": 1, "rrdf": 0})
     assert lines() == (True, False, True, False)
     assert lines(clock_synced=False) == (True, False, False, False)  # uploads wait, nothing is held
@@ -557,7 +558,7 @@ def test_the_finished_view_stays_a_minute_then_fades_and_a_new_session_brings_it
 def test_one_transfer_view_updated_in_place_and_still_under_reduced_motion():
     page, script = dashboard.PAGE, dashboard.SCRIPT
     assert page.count('id="transfer"') == 1 and "strip(" not in script  # one view for the Pi, none per session
-    body = script[script.index("function transfer(t)"):script.index("// Sessions whose")]
+    body = script[script.index("function transfer(t"):script.index("// Sessions whose")]
     assert "createElement" not in body and "replaceChildren" not in body  # numbers change, the lines don't restart
     assert "@media (prefers-reduced-motion: reduce) { .transfer .flow.on { animation:none; } }" in page
     assert "http" not in page.split("<body>")[1]  # nothing loaded from the internet
@@ -583,3 +584,51 @@ def test_a_page_opened_on_0_1_26_keeps_working_and_later_pages_reload_on_a_new_r
     assert s["version"] == __version__
     assert "if (version && s.version !== version) return location.reload();" in dashboard.SCRIPT
 
+
+
+def test_dicom_still_arriving_says_sending_and_each_finished_send_counts_over_once(env):
+    """While a send arrives, Scanner says "sending…". Once it has all arrived, the page counts its own files over
+    to the Pi once: a second send of the exam plays again, for its new files only."""
+    from conftest import make_dicom
+    from pydicom.uid import generate_uid
+
+    from hyperwheel.organiser import Organiser
+    organiser = Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock)
+    uid, series = generate_uid(), generate_uid()
+    for _ in range(3):
+        env.orthanc.receive(make_dicom(uid, series)[1])
+    organiser.follow()
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    s = snap(env)
+    assert s["transfer"]["scanner"]["sending"] and s["batches"] == []
+
+    env.orthanc.stable(uid)
+    env.advance(1)
+    organiser.follow()
+    study = env.store.study_by_uid(uid)
+    s = snap(env)
+    assert not s["transfer"]["scanner"]["sending"]
+    assert s["batches"] == [{"key": f"{study.id}:{study.stable_at}", "dicom": 3}]
+    first = s["batches"][0]["key"]
+    env.uploader().run_once()
+    env.store.update_study(study.id, raw_checked_at=env.clock())  # its folder listed: nothing left to move
+    s = snap(env)  # all on GRIP: still listed, so a page opened now knows this send is old
+    assert s["transfer"]["done"] and [b["key"] for b in s["batches"]] == [first]
+
+    env.advance(60)
+    for _ in range(2):  # a second part of the exam
+        env.orthanc.receive(make_dicom(uid, series)[1])
+    organiser.follow()
+    s = snap(env)
+    assert s["transfer"]["scanner"]["sending"] and s["batches"] == []
+    env.orthanc.stable(uid)
+    env.advance(1)
+    organiser.follow()
+    s = snap(env)
+    assert [b["dicom"] for b in s["batches"]] == [2] and s["batches"][0]["key"] != first
+
+    script = dashboard.SCRIPT
+    assert "const n = firstDraw ? 0 : fresh.reduce(" in script  # never for what was there when the page opened
+    assert 'if (n && !matchMedia("(prefers-reduced-motion: reduce)").matches) countOver(t, n, from);' in script
+    assert "const from = Math.max(0, (t.pi.dicom || 0) - n);" in script  # never past the session's size
+    assert "(now - start) / 1500" in script and 'id="t-sd"' in dashboard.PAGE
