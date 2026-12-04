@@ -915,3 +915,13 @@ def test_every_prompt_takes_backspace_as_erasing(monkeypatch, typed, saved):
     console = datasetscmd.Console()
     assert console.ask("Scanner login: ") == saved and console.ask_hidden("Password: ") == saved
     assert hasattr(datasetscmd, "readline")  # line editing for input() on the Pi's terminal
+
+
+def test_no_answer_is_kept_for_the_up_key(monkeypatch):
+    """Setup asks for the new datamanager password to be typed back: Up at the next prompt mustn't show it."""
+    from hyperwheel import datasetscmd
+    readline = pytest.importorskip("readline")
+    readline.add_history("not-a-real-password")
+    monkeypatch.setattr("builtins.input", lambda prompt="": "not-a-real-password")
+    assert datasetscmd.Console().ask("Type it back: ") == "not-a-real-password"
+    assert readline.get_current_history_length() == 0

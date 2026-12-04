@@ -57,9 +57,9 @@ from . import rawpull
 from .state import DONE_FILE_STATES, Store
 
 try:
-    import readline  # noqa: F401  line editing for input(): Backspace and the arrow keys work as people expect
+    import readline  # line editing for input(): Backspace and the arrow keys work as people expect
 except ImportError:  # pragma: no cover
-    pass
+    readline = None
 
 SERVICE = "hyperwheel.service"
 DASHBOARD = "hyperwheel-dashboard.service"
@@ -96,7 +96,11 @@ def erased(text: str) -> str:
 
 
 def _ask(prompt: str) -> str:
-    return erased(input(prompt))
+    try:
+        return erased(input(prompt))
+    finally:
+        if readline:  # no answer is kept for the Up key, not even a password typed back to check it
+            readline.clear_history()
 
 
 def _ask_hidden(prompt: str) -> str:
