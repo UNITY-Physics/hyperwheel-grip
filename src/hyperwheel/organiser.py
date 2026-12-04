@@ -93,7 +93,7 @@ class Organiser:
                 last_acquisition=_iso(info.acquisition),
             )
             log.info("study %s: receiving", info.study_uid)
-            self.store.set_cursor(f"{ARRIVED}{study.id}", 1)
+            self._count_arrival(study.id, lambda: 1)
             return
         fields = {}
         if info.acquisition and (study.last_acquisition is None or _iso(info.acquisition) > study.last_acquisition):
@@ -105,12 +105,21 @@ class Organiser:
         elif study.state == "receiving":
             if fields:
                 self.store.update_study(study.id, **fields)
-            self.store.set_cursor(f"{ARRIVED}{study.id}", self.store.cursor(f"{ARRIVED}{study.id}") + 1)
+            self._count_arrival(study.id, lambda: self.store.cursor(f"{ARRIVED}{study.id}") + 1)
         else:
             self.store.move_study(study.id, "receiving", **fields)
             log.info("study %s: more images arrived. Receiving again", info.study_uid)
-            on_pi = [f for f in self.store.files(study.id, kind="dicom") if f.state not in DONE_FILE_STATES]
-            self.store.set_cursor(f"{ARRIVED}{study.id}", len(on_pi) + 1)
+            self._count_arrival(study.id, lambda: 1 + sum(
+                f.state not in DONE_FILE_STATES for f in self.store.files(study.id, kind="dicom")))
+
+    def _count_arrival(self, study_id: int, count: Callable[[], int]) -> None:
+        """Set a study's count of arrived images for the Upload Monitor. Display only: a failure is logged and never
+        stops the change being handled, so staging and uploads go on."""
+        try:
+            self.store.set_cursor(f"{ARRIVED}{study_id}", count())
+        except Exception as e:
+            log.warning("study id %d: the count of arrived images wasn't updated (%s). The Upload Monitor may show "
+                        "a lower count until the images are recorded", study_id, e)
 
     def _uids_ok(self, info: InstanceInfo, instance_id: str) -> bool:
         if is_uid(info.study_uid) and is_uid(info.sop_uid) and is_uid(info.series_uid):
@@ -271,8 +280,11 @@ class Organiser:
                 # Nothing of this study is left on the Pi; keep no patient data either.
                 self.store.move_study(study.id, "archived", patient_id=None, patient_name=None, patient_sex=None,
                                       patient_birth_date=None)
-        self.store.delete_cursors(ARRIVED, keep={f"{ARRIVED}{s.id}" for s in self.store.studies(
-            states=("receiving", "stable", "checking"))})
+        try:  # display only, so a failure never stops the rest of housekeeping
+            self.store.delete_cursors(ARRIVED, keep={f"{ARRIVED}{s.id}" for s in self.store.studies(
+                states=("receiving", "stable", "checking"))})
+        except Exception as e:
+            log.warning("old counts of arrived images weren't removed (%s). Tried again at the next housekeeping", e)
         for study in self.store.studies(states=("receiving", "stable")):  # stable: an earlier try broke off
             routed = study.project or self.routing.project_for_login(login_from_operators_name(study.operators_name))
             if routed and self.clock() - study.updated_at > STUCK_S:

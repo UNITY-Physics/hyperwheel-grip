@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import json
 import socket
+import sqlite3
 import sys
 import threading
 import urllib.request
@@ -675,3 +676,51 @@ def test_the_pi_counts_dicom_live_as_it_arrives_and_the_scanner_stays_unknown(en
     organiser.housekeeping()  # the count of a send that has arrived isn't kept
     assert env.store.cursor(f"{ARRIVED}{study.id}") == 0
     assert "countOver" not in dashboard.SCRIPT and "batches" not in dashboard.SCRIPT
+
+
+def test_the_pi_count_never_drops_while_a_send_is_recorded(env):
+    """Once a send has all arrived, its images are recorded one by one: the count stays at what arrived until the
+    recorded files catch up."""
+    from hyperwheel.organiser import ARRIVED
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.13", state="stable", project=PROJECT, study_date="20261027",
+                                study_time="132802")
+    env.store.set_cursor(f"{ARRIVED}{study.id}", 5)
+    for i in range(2):
+        env.store.add_file(kind="dicom", name=f"{i}.dcm", state="staged", study_id=study.id, sop_uid=f"1.2.13.{i}")
+    assert snap(env)["transfer"]["pi"]["dicom"] == 5
+
+
+def test_a_failed_count_never_stops_staging(env, caplog, monkeypatch):
+    """The count of arrived images is for the Upload Monitor only. If writing it fails, the images are still
+    recorded and staged, the change log moves on, and the failure is logged."""
+    from conftest import make_dicom
+    from pydicom.uid import generate_uid
+
+    from hyperwheel.organiser import ARRIVED, CURSOR, Organiser
+    real = env.store.set_cursor
+
+    def failing(name, value):
+        if name.startswith(ARRIVED):
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(name, value)
+
+    monkeypatch.setattr(env.store, "set_cursor", failing)
+    monkeypatch.setattr(env.store, "delete_cursors", lambda *a, **k: (_ for _ in ()).throw(
+        sqlite3.OperationalError("disk I/O error")))
+    organiser = Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock)
+    uid, series = generate_uid(), generate_uid()
+    for _ in range(3):
+        env.orthanc.receive(make_dicom(uid, series)[1])
+    assert organiser.follow() == 3
+    env.orthanc.stable(uid)
+    env.advance(1)
+    organiser.follow()
+    organiser.housekeeping()
+    study = env.store.study_by_uid(uid)
+    assert study.state == "ready" and env.store.cursor(CURSOR) > 0
+    assert [f.state for f in env.store.files(study.id)] == ["staged"] * 3
+    assert "the count of arrived images wasn't updated" in caplog.text
+    assert "old counts of arrived images weren't removed" in caplog.text
+    env.uploader().run_once()
+    assert all(f.state == "deleted" for f in env.store.files(study.id))
