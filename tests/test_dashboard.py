@@ -61,7 +61,6 @@ def test_states_an_operator_sees(env, scanner):
     assert {k: v for k, v in card["strip"].items() if k != "bytes"} == {
         "dicom": {"in": False, "in_held": False, "pi": 11, "out": True, "held": False, "grip": 0},
         "rrdf": {"scanner": None, "in": True, "in_held": False, "pi": 0, "out": False, "held": False, "grip": 0}}
-    assert s["batches"] == [{"key": f"{card['id']}:{env.clock()}", "dicom": 11}]  # all arrived
     assert card["state"] == "Transferring"
     assert s["transfer"] == {"scanner": {"dicom": 0, "rrdf": None}, "pi": {"dicom": 11, "rrdf": 0},
                              "grip": {"dicom": 0, "rrdf": 0}, "in": True, "out": True, "in_held": False,
@@ -506,7 +505,19 @@ def test_an_odd_series_number_never_breaks_the_page(env):
     for i, number in enumerate(("\u00b2", " 4 ", None)):
         env.store.add_file(kind="dicom", name=f"{i}.dcm", state="staged", study_id=study.id, sop_uid=f"1.2.11.{i}",
                            series_uid=f"1.2.11.9.{i}", series_number=number)
-    assert [x["number"] for x in snap(env)["studies"][0]["series"]] == ["4", "\u00b2", ""]
+    assert [x["number"] for x in snap(env)["studies"][0]["series"]] == ["\u00b2", "4", ""]
+
+
+def test_series_follow_the_exam_by_time_then_by_arrival(env):
+    """The DWI run first comes first, whatever its number. Series with the same time (or none) keep the order they
+    arrived in."""
+    study = env.store.add_study("1.2.12", state="ready", project=PROJECT, raw_checked_at=env.clock())
+    for i, (number, time) in enumerate((("3", "2026-12-04T15:20:00"), ("201", "2026-12-04T15:05:00"),
+                                        ("206", "2026-12-04T15:05:00"), ("202", "2026-12-04T15:05:00"),
+                                        ("9", None))):
+        env.store.add_file(kind="dicom", name=f"{i}.dcm", state="staged", study_id=study.id, sop_uid=f"1.2.12.{i}",
+                           series_uid=f"1.2.12.9.{i}", series_number=number, acquisition_time=time)
+    assert [x["number"] for x in snap(env)["studies"][0]["series"]] == ["9", "201", "206", "202", "3"]
 
 
 def test_the_transfer_view_moves_only_where_files_move_and_turns_amber_where_they_are_held(env):
@@ -618,49 +629,49 @@ def test_a_page_opened_on_0_1_26_keeps_working_and_later_pages_reload_on_a_new_r
 
 
 
-def test_dicom_still_arriving_is_unknown_on_the_scanner_and_each_finished_send_counts_over_once(env):
-    """While a send arrives, the scanner's DICOM count isn't known (a dash). Once it has all arrived, the page counts
-    its own files over to the Pi once: a second send of the exam plays again, for its new files only."""
+def test_the_pi_counts_dicom_live_as_it_arrives_and_the_scanner_stays_unknown(env):
+    """While a send arrives, the Pi's DICOM count goes up with each image (the organiser counts them: the files are
+    recorded only once the send is complete), and the scanner's count isn't known (a dash). A second part of the
+    exam counts on from what is still on the Pi."""
     from conftest import make_dicom
     from pydicom.uid import generate_uid
 
-    from hyperwheel.organiser import Organiser
+    from hyperwheel.organiser import ARRIVED, Organiser
     organiser = Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock)
     uid, series = generate_uid(), generate_uid()
-    for _ in range(3):
-        env.orthanc.receive(make_dicom(uid, series)[1])
-    organiser.follow()
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
-    s = snap(env)
-    assert s["transfer"]["scanner"]["dicom"] is None and s["batches"] == []
 
-    env.orthanc.stable(uid)
-    env.advance(1)
-    organiser.follow()
-    study = env.store.study_by_uid(uid)
-    s = snap(env)
-    assert s["transfer"]["scanner"]["dicom"] == 0
-    assert s["batches"] == [{"key": f"{study.id}:{study.stable_at}", "dicom": 3}]
-    first = s["batches"][0]["key"]
-    env.uploader().run_once()
-    env.store.update_study(study.id, raw_checked_at=env.clock())  # its folder listed: nothing left to move
-    s = snap(env)  # all on GRIP: still listed, so a page opened now knows this send is old
-    assert s["transfer"]["done"] and [b["key"] for b in s["batches"]] == [first]
+    def counts():
+        t = snap(env)["transfer"]
+        return t["scanner"]["dicom"], t["pi"]["dicom"], t["grip"]["dicom"], t["bar"]
 
-    env.advance(60)
-    for _ in range(2):  # a second part of the exam
+    for expected in (1, 2, 3):
         env.orthanc.receive(make_dicom(uid, series)[1])
-    organiser.follow()
-    s = snap(env)
-    assert s["transfer"]["scanner"]["dicom"] is None and s["batches"] == []
+        organiser.follow()
+        assert counts() == (None, expected, 0, None)  # no bar while images arrive
     env.orthanc.stable(uid)
     env.advance(1)
     organiser.follow()
-    s = snap(env)
-    assert [b["dicom"] for b in s["batches"]] == [2] and s["batches"][0]["key"] != first
+    assert counts()[:3] == (0, 3, 0)  # the recorded files now
 
-    script = dashboard.SCRIPT
-    assert "const n = firstDraw ? 0 : fresh.reduce(" in script  # never for what was there when the page opened
-    assert 'if (n && !matchMedia("(prefers-reduced-motion: reduce)").matches) countOver(t, n, from);' in script
-    assert "const from = Math.max(0, (t.pi.dicom || 0) - n);" in script  # never past the session's size
-    assert "(now - start) / 1500" in script and 'id="t-sd"' in dashboard.PAGE
+    for expected in (4, 5):  # a second part, before the first is on GRIP
+        env.orthanc.receive(make_dicom(uid, series)[1])
+        organiser.follow()
+        assert counts() == (None, expected, 0, None)
+    env.orthanc.stable(uid)
+    env.advance(1)
+    organiser.follow()
+    assert counts()[:3] == (0, 5, 0)
+    env.uploader().run_once()
+    assert counts()[:3] == (0, 0, 5)
+
+    env.orthanc.receive(make_dicom(uid, series)[1])  # a third part, after everything went up
+    organiser.follow()
+    assert counts() == (None, 1, 5, None)
+    study = env.store.study_by_uid(uid)
+    env.orthanc.stable(uid)
+    env.advance(1)
+    organiser.follow()
+    organiser.housekeeping()  # the count of a send that has arrived isn't kept
+    assert env.store.cursor(f"{ARRIVED}{study.id}") == 0
+    assert "countOver" not in dashboard.SCRIPT and "batches" not in dashboard.SCRIPT

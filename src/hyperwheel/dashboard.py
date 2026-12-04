@@ -29,7 +29,7 @@ from pathlib import Path
 from . import __version__, connect, hostkeys, reach, speed
 from .config import DashboardSettings, Routing, SiteConfig
 from .ids import login_from_operators_name
-from .organiser import STUCK_S
+from .organiser import ARRIVED, STUCK_S
 from .rawpull import listing_due
 from .state import DONE_FILE_STATES, PENDING_FILE_STATES, Store
 
@@ -52,14 +52,15 @@ def _on_grip(files: list) -> int:
     return sum(f.state in ("confirmed", "deleted") for f in files)
 
 
-def _strip(state: str, dicom: list, rrdf: list, waiting: list, raw_pending: bool, *, receiving_ok: bool,
+def _strip(state: str, dicom: list, rrdf: list, waiting: list, raw_pending: bool, *, arrived: int, receiving_ok: bool,
            fetching_ok: bool, offline: bool, key_blocked: bool) -> dict | None:
     """Where a session's files are: on the scanner, on the Pi, on GRIP. None once everything is on GRIP.
 
     "in" and "out" say whether files are moving now (scanner to Pi, Pi to GRIP), "in_held" that files wait on the
     scanner because it can't be read, "held" that files on the Pi wait for a person (refused by GRIP, held for a
     check, or no working key). DICOM starts on the Pi: the Pi can't
-    count what the scanner hasn't sent. RRDF counts every file in the scanner folder from the first listing, so
+    count what the scanner hasn't sent. While a send arrives, the Pi's count is ``arrived`` (the organiser counts
+    each image as it comes) until the recorded files catch up. RRDF counts every file in the scanner folder from the first listing, so
     its total never counts up. A count of None isn't known yet, and an RRDF row of None means no RRDF. "bytes" is
     [on GRIP, all], from the sizes the Pi recorded (DICOM on arrival, RRDF at the first listing)."""
     raw_waiting = len(waiting)
@@ -77,8 +78,9 @@ def _strip(state: str, dicom: list, rrdf: list, waiting: list, raw_pending: bool
 
     dicom_row = {"in": arriving and receiving_ok, "in_held": arriving and not receiving_ok, **out(on_pi["dicom"]),
                  "grip": _on_grip(dicom)}
-    if arriving and not dicom:
-        dicom_row["pi"] = None  # images arrive in Orthanc first and are counted once the session is complete
+    if arriving:
+        # Its files are recorded once the send is complete: until then, the images the organiser counted.
+        dicom_row["pi"] = max(arrived, dicom_row["pi"]) or None
     rrdf_row = {"scanner": raw_waiting, "in": raw_pending and fetching_ok, "in_held": raw_pending and not fetching_ok,
                 **out(on_pi["rrdf"]), "grip": _on_grip(rrdf)}
     if (arriving or raw_pending) and not raw_waiting and not rrdf:
@@ -145,7 +147,7 @@ def _bar(strips: list[dict]) -> float | None:
     crawl. None until every count is known (images all in, folders listed), so it never jumps back for a session.
     shortcut: it covers the sessions still in progress, so it drops when an older one finishes while a newer one is
     still uploading. Keeping finished sessions in the sum would need stored state."""
-    if any(s["dicom"]["pi"] is None or (s["rrdf"] and s["rrdf"]["scanner"] is None) for s in strips):
+    if any(s["dicom"]["in"] or s["dicom"]["in_held"] or (s["rrdf"] and s["rrdf"]["scanner"] is None) for s in strips):
         return None
     on_grip, total = (sum(s["bytes"][i] for s in strips) for i in (0, 1))
     return on_grip / total if total else None
@@ -169,7 +171,9 @@ _NOT_DIAGNOSTIC = re.compile(r"\s*-\s*NOT FOR DIAGNOSTIC USE\s*$", re.IGNORECASE
 
 def _sequences(dicom: list, rrdf: list) -> tuple[list[dict], list[dict]]:
     """A session's DICOM series and RRDF files, for its "Show sequences" lists. Only what the Pi recorded, so the
-    lists still work once the local copies are deleted. Not paired up: any linking happens on GRIP."""
+    lists still work once the local copies are deleted. Not paired up: any linking happens on GRIP. Both in the
+    order of the exam: series by when they were acquired (the recorded acquisition or series time), then by the
+    order they arrived on the Pi, RRDF files by the run time in their names."""
     by_series: dict[str, list] = {}
     for f in dicom:
         by_series.setdefault(f.series_uid or "", []).append(f)
@@ -177,7 +181,7 @@ def _sequences(dicom: list, rrdf: list) -> tuple[list[dict], list[dict]]:
     for files in by_series.values():
         number = next((f.series_number.strip() for f in files if f.series_number), "")
         started = min((f.acquisition_time for f in files if f.acquisition_time), default="")
-        series.append(((int(number) if number.isdecimal() else float("inf"), started),
+        series.append(((started, min(f.id for f in files)),
                        {"number": number, "description": _NOT_DIAGNOSTIC.sub("", files[0].series_description or ""),
                         "total": len(files), "on_grip": _on_grip(files)}))
     files = []
@@ -272,14 +276,10 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             stuck = True
         flags = store.open_flags(study_id=s.id)
         key = store.key_status(s.project) if s.project else None
-        strip = _strip(s.state, dicom, rrdf, waiting, raw_pending, receiving_ok=receiving_ok,
+        strip = _strip(s.state, dicom, rrdf, waiting, raw_pending, arrived=store.cursor(f"{ARRIVED}{s.id}"),
+                       receiving_ok=receiving_ok,
                        fetching_ok=fetching_ok, offline=offline, key_blocked=bool(key and key[0] in _KEY_BLOCKED))
         series, rrdf_files = _sequences(dicom, rrdf)
-        # The DICOM of the latest send, once it has all arrived: its files are staged right after stable_at is set.
-        batch = None
-        if s.stable_at is not None and s.state not in ("receiving", "stable"):
-            if n := sum(f.created_at >= s.stable_at for f in dicom):
-                batch = {"key": f"{s.id}:{s.stable_at}", "dicom": n}
         if not cards:
             newest_done_at = max((f.updated_at for f in files), default=s.updated_at)
         cards.append({
@@ -290,7 +290,6 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             "state": (HELD_TEXT if s.state == "held" else REFUSED_TEXT if any(f.state == "refused" for f in files)
                       else "Transferring" if strip else "On GRIP"),
             "strip": strip,
-            "batch": batch,
             "flags": [{"level": f.level, "text": f.detail} for f in flags],
             "series": series,
             "rrdf_files": rrdf_files,
@@ -392,7 +391,6 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
         "transfer": _transfer(cards, newest_done_at, now),
         # DICOM sends that have all arrived, for the page to count over from Scanner to Pi once each. Every
         # session's, even with the transfer view hidden, so the page knows at its first draw what is old.
-        "batches": [c["batch"] for c in cards if c["batch"]],
         "keys": keys,
         "free_gb": round(free_gb, 1) if free_gb is not None else None,
         "upload_mb_s": speed.average_mb_s(store),
@@ -595,9 +593,18 @@ PAGE = """<!doctype html>
           <line id="leg-out" class="leg" x1="172" y1="28" x2="228" y2="28"/>
           <line id="flow-in" class="flow" x1="72" y1="28" x2="128" y2="28"/>
           <line id="flow-out" class="flow" x1="172" y1="28" x2="228" y2="28"/>
-          <g class="ic"><rect x="32" y="6" width="36" height="5" rx="2.5"/><rect x="32" y="24" width="36" height="5" rx="2.5"/>
-            <path d="M36 11v13"/><path d="M45 24a5 5 0 0 1 10 0"/><rect x="38" y="33" width="24" height="14" rx="4"/>
-            <circle cx="42" cy="50" r="1.8"/><circle cx="58" cy="50" r="1.8"/></g>
+          <!-- Drawn on a 64 x 72 grid and scaled by 0.75, so its line weights are divided by 0.75 to match the others. -->
+          <g class="ic" transform="translate(26 -1) scale(0.75)" style="stroke-width:2.133">
+            <rect x="8" y="8" width="48" height="7" rx="3.5"/>
+            <rect x="8" y="34.5" width="48" height="7" rx="3.5"/>
+            <path d="M12 15v19.5M16 15v19.5"/>
+            <path style="stroke-width:2.8" d="M26 34.2C23.4 31.4 22.6 28 23.2 25C24.4 20.6 28.4 18.5 33 18.5C37.6 18.5 41.6 20.6 42.8 25C43.4 28 42.6 31.4 40 34.2"/>
+            <path d="M27 41.5v5.5M37 41.5v5.5"/>
+            <path d="M18 47h28a5 5 0 0 1 5 5v6a5 5 0 0 1-5 5H18a5 5 0 0 1-5-5v-6a5 5 0 0 1 5-5z"/>
+            <path d="M18 51v8M21 51v8"/>
+            <circle cx="18" cy="67" r="2.6"/>
+            <circle cx="32" cy="67" r="2.6"/>
+            <circle cx="46" cy="67" r="2.6"/></g>
           <g class="ic"><rect x="132" y="16" width="36" height="24" rx="4"/><path d="M161 21h4M161 27h4M161 33h4"/>
             <circle cx="138" cy="34" r="1.8" fill="#97c459" stroke="none"/></g>
           <g class="ic"><path d="M236 40h34a9 9 0 0 0 0-18 12 12 0 0 0-23-3 8.5 8.5 0 0 0-11 21z"/>
@@ -669,39 +676,10 @@ function showTransfer(show) {
     if (!show) box.hidden = true;
   });
 }
-// DICOM sends already counted over from Scanner to Pi, or already there at the first draw: each plays once.
-const played = new Set();
-let firstDraw = true, counting = null;
 function setText(id, text) { document.getElementById(id).textContent = text; }
-function transfer(t, batches) {
+function transfer(t) {
   showTransfer(!!t);
-  const fresh = batches.filter(b => !played.has(b.key));
-  for (const b of fresh) played.add(b.key);
-  const n = firstDraw ? 0 : fresh.reduce((sum, b) => sum + b.dicom, 0);
-  firstDraw = false;
-  if (counting) { counting.t = t; return; }  // the real counts follow once the count is over
-  if (!t) return;
-  draw(t);
-  // From what was on the Pi before this send: the Pi may already show some of it, copied while it arrived.
-  const from = Math.max(0, (t.pi.dicom || 0) - n);
-  if (n && !matchMedia("(prefers-reduced-motion: reduce)").matches) countOver(t, n, from);
-}
-// A send that has all arrived: its full count under Scanner, counted over to the Pi in 1.5 s.
-function countOver(t, n, from) {
-  counting = {t};
-  const start = performance.now();
-  const step = now => {
-    const moved = Math.round(n * Math.min(1, (now - start) / 1500));
-    setText("t-sd", String(n - moved));
-    setText("t-pd", String(from + moved));
-    if (moved < n) return requestAnimationFrame(step);
-    setTimeout(() => {  // the 0 stays a moment, then the real counts
-      const latest = counting.t;
-      counting = null;
-      if (latest) draw(latest);
-    }, 500);
-  };
-  step(start);  // at once: the real counts never show first
+  if (t) draw(t);
 }
 // The dots move by script, not by a CSS animation, which Safari on an iPad didn't run. They stand still under
 // reduced motion, and the loop stops while no line is moving or the view is hidden.
@@ -776,7 +754,7 @@ function render(s) {
   const general = document.getElementById("general");
   general.replaceChildren();
   flags(general, s.general);
-  transfer(s.transfer, s.batches);
+  transfer(s.transfer);
 
   const studies = document.getElementById("studies");
   studies.replaceChildren();
