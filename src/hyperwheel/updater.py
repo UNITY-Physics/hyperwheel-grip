@@ -21,8 +21,9 @@ A check:
 5. **Flags:** ``manual_only`` and ``kernel_or_firmware`` releases are applied only
    by ``update now``; ``orthanc_db_change`` never by the updater.
 6. **Idle:** nothing being received or fetched, and nothing new from the scanner
-   for 30 minutes (``update now``: 1 minute). Otherwise it waits, up to 5 hours,
-   then tries again at the next check.
+   for a minute (the timer and ``update now`` alike), looked at again right before
+   the install starts. Otherwise it waits, up to 5 hours, then tries again at the
+   next check.
 7. **Install:** with the new release's own ``install.sh``, the same steps as an
    install by hand. Site settings and keys are never touched.
 8. **Health check:** Orthanc answers; Hyperwheel runs and writes its heartbeat; the
@@ -63,8 +64,7 @@ from .release import (CHANNELS, CHANNEL_FILE, CHANNEL_SIGNATURE, MANIFEST, RETIR
 
 log = logging.getLogger("hyperwheel.updater")
 
-QUIET_S = 30 * 60
-QUIET_NOW_S = 60
+QUIET_S = 60  # the timer's update and 'update now' alike
 MAX_WAIT_S = 5 * 3600
 POLL_S = 60
 HEALTH_WAIT_S = 180
@@ -111,6 +111,18 @@ class Paths:
     def request(self) -> Path: return self.state / "now-requested"
     @property
     def service_unit(self) -> Path: return self.layout.units / "hyperwheel.service"
+
+
+def fetching_rrdf(staging: Path, now: float, quiet_s: float) -> bool:
+    """An RRDF file is downloading: rawpull writes it to a .part file next to where it goes, and removes that when
+    done. One left by a power cut stops changing, so only one written to within quiet_s counts."""
+    for part in staging.glob("*/*/RRDF/.hyperwheel-*.part"):
+        try:
+            if now - part.stat().st_mtime < quiet_s:
+                return True
+        except OSError:
+            pass  # finished meanwhile
+    return False
 
 
 class Pi:
@@ -220,6 +232,7 @@ class Updater:
     os_install: Callable[[Sequence[str]], int] = install_os_packages
     reboot: Callable[[], None] = reboot_pi
     _reboot_now: bool = field(default=False, init=False, repr=False)
+    _orthanc_seen: int | None = field(default=None, init=False, repr=False)  # Orthanc's change log, last looked at
 
     # ---- the whole check ----------------------------------------------------------------
 
@@ -258,7 +271,7 @@ class Updater:
         if (pending := self._pending()) is not None:
             cut_short = self.current_version() == pending["version"]
             # Checked as an install is: once the Pi is idle (a service catching up after a restart isn't failing).
-            if cut_short and not self.wait_until_idle(QUIET_NOW_S if now else QUIET_S):
+            if cut_short and not self.wait_until_idle(QUIET_S):
                 return f"{pending['version']}'s checks were cut short by a restart. They're done again once the Pi " \
                        "is idle (will try again at the next check)"
             with open(self.paths.installing, "w") as lock:
@@ -284,7 +297,7 @@ class Updater:
         if manifest.min_image and self.image_version() < manifest.min_image:
             return f"{channel.version} needs an image from {manifest.min_image} or later (this Pi: " \
                    f"{self.image_version() or 'unknown'})"
-        if not self.wait_until_idle(QUIET_NOW_S if now else QUIET_S):
+        if not self.wait_until_idle(QUIET_S):
             return f"{channel.version} is ready. Waiting for the Pi to be idle (will try again at the next check)"
         return self.apply(folder, channel.version, current)
 
@@ -304,9 +317,12 @@ class Updater:
         if current in failed:
             return f"{up_to_date}. ALERT: its OS updates didn't install here before ({failed[current]}). The Pi " \
                    "keeps the ones it has. Ask your Hyperwheel admin"
-        if not self.wait_until_idle(QUIET_NOW_S if now else QUIET_S):
+        if not self.wait_until_idle(QUIET_S):
             return f"{up_to_date}. Its OS updates are ready. Waiting for the Pi to be idle (will try again at the " \
                    "next check)"
+        if reason := self.busy_now():
+            return f"{up_to_date}. Its OS updates are ready, but the Pi got busy just before they were installed " \
+                   f"({reason}). Will try again at the next check"
         names = ", ".join(sorted(Path(d).name.split("_", 1)[0] for d in debs))
         code = self.os_install(debs)
         if code != 0:
@@ -379,13 +395,9 @@ class Updater:
         """True once the Pi has been idle for quiet_s; False if it isn't within MAX_WAIT_S."""
         start = self.clock()
         quiet_since = start
-        last, _ = self.pi.orthanc_new_images(None)
+        self._orthanc_seen, _ = self.pi.orthanc_new_images(None)
         while True:
-            reason = self.pi.busy(quiet_s)
-            change, new_images = self.pi.orthanc_new_images(last)
-            if new_images:
-                reason = reason or "Orthanc is receiving images"
-            last = change if change is not None else last
+            reason = self.busy_now(quiet_s)
             if reason:
                 quiet_since = self.clock()
             elif self.clock() - quiet_since >= quiet_s:
@@ -396,6 +408,16 @@ class Updater:
                 return False
             self.sleep(POLL_S)
 
+    def busy_now(self, quiet_s: float = QUIET_S) -> str | None:
+        """Why the Pi isn't idle at this moment, or None: something still to come from the scanner, something
+        recorded or an RRDF file fetched within quiet_s, or an image into Orthanc since the last look. Checked at
+        each poll of the wait, and once more right before an install starts."""
+        reason = self.pi.busy(quiet_s)
+        change, new_images = self.pi.orthanc_new_images(self._orthanc_seen)
+        if change is not None:
+            self._orthanc_seen = change
+        return reason or ("Orthanc is receiving images" if new_images else None)
+
     # ---- 7-10. install, check, roll back ----------------------------------------------------
 
     def apply(self, folder: Path, version: str, before: str | None) -> str:
@@ -403,6 +425,9 @@ class Updater:
         while it's held, so no dataset changes during an install or its rollback."""
         with open(self.paths.installing, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)  # a datasets command holds it only for a moment
+            if reason := self.busy_now():
+                return f"{version} is ready, but the Pi got busy just before the install ({reason}). Will try " \
+                       "again at the next check"
             return self._apply(folder, version, before)
 
     def _apply(self, folder: Path, version: str, before: str | None) -> str:
@@ -757,7 +782,9 @@ class LivePi(Pi):
                     return "images or RRDF are still coming from the scanner"
             last = store.last_arrival()
             if last is not None and now - last < quiet_s:
-                return f"something arrived from the scanner {int((now - last) // 60)} minutes ago"
+                return f"something arrived from the scanner {int(now - last)} seconds ago"
+            if self.site and fetching_rrdf(self.site.staging_dir, now, quiet_s):
+                return "RRDF is being fetched from the scanner"
             return None
         finally:
             store.close()
