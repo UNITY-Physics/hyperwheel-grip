@@ -25,11 +25,14 @@ NEW_CLIENT = "site-b-study-one"
 class Scripted:
     """Plays a data manager at the keyboard: visible answers, hidden answers, and what was shown."""
 
-    def __init__(self, answers=(), hidden=()):
+    def __init__(self, answers=(), hidden=(), names=()):
         self.answers, self.hidden, self.shown, self.prompts = list(answers), list(hidden), [], []
+        self.names = list(names)  # answers to the display-name question: Enter (the client ID) once they run out
 
     def ask(self, prompt):
         self.prompts.append(prompt)
+        if prompt.startswith("Name to show on the Upload Monitor"):
+            return self.names.pop(0) if self.names else ""
         if not self.answers:
             raise EOFError
         return self.answers.pop(0)
@@ -164,6 +167,53 @@ def test_stopping_at_any_prompt_changes_nothing(pi, env):
                   Scripted(answers=[NEW_CLIENT, "one", ""], hidden=[""]), Scripted(answers=[NEW_CLIENT])):
         assert pi.run("add", typed) == 1 and "Stopped. Nothing was changed." in typed.text
     assert pi.routing_path.read_text() == before and pi.restarts == []
+
+
+# ---- display names ----
+
+
+def test_add_can_name_the_dataset_for_the_upload_monitor_in_a_file_of_its_own(pi, env):
+    typed = Scripted(answers=[NEW_CLIENT, "one", ""], hidden=[NEW_SECRET], names=["Study One"])
+    assert pi.run("add", typed) == 0, typed.text
+    dataset = pi.routing().projects[NEW_CLIENT]
+    assert (dataset.short, dataset.label) == ("Study One", f"Study One ({NEW_CLIENT})")
+    assert f"Added Study One ({NEW_CLIENT}), for scans from one." in typed.text
+    names = pi.routing_path.with_name("dataset-names.toml")
+    assert stat.S_IMODE(os.stat(names).st_mode) == 0o644
+    assert "Study One" not in pi.routing_path.read_text()  # routing.toml as a release without names reads it
+
+    listed = Scripted()
+    assert pi.run("list", listed) == 0 and f"  Study One ({NEW_CLIENT})" in listed.text
+    assert f"  {PROJECT}" in listed.text  # not named: its client ID, as before
+
+
+def test_a_name_another_dataset_goes_by_is_refused_and_enter_keeps_the_client_id(pi):
+    typed = Scripted(answers=[NEW_CLIENT, "one", ""], hidden=[NEW_SECRET], names=[PROJECT.upper(), "x" * 41, ""])
+    assert pi.run("add", typed) == 0, typed.text
+    assert f"That name can't be used: the dataset {PROJECT} already goes by {PROJECT.upper()}." in typed.text
+    assert "That name can't be used: a name is 1 to 40" in typed.text
+    assert pi.routing().projects[NEW_CLIENT].display_name is None and f"Added {NEW_CLIENT}," in typed.text
+
+
+def test_change_sets_and_clears_the_name_and_restarts_only_the_upload_monitor(pi):
+    typed = Scripted(answers=["1", "3"], names=["Sandbox Study"])
+    assert pi.run("change", typed) == 0, typed.text
+    assert pi.routing().projects[PROJECT].short == "Sandbox Study"
+    assert pi.service == ["dashboard"] and pi.restarts == []  # uploads carry on
+    assert f"Messages about its key show Sandbox Study ({PROJECT})." in typed.text
+    typed = Scripted(answers=["Sandbox Study", "3"], names=[""])  # picked by its name, then back to the client ID
+    assert pi.run("change", typed) == 0, typed.text
+    assert pi.routing().projects[PROJECT].display_name is None
+    assert f"The Upload Monitor now shows {PROJECT} for this dataset." in typed.text and ";" not in typed.text
+
+
+def test_a_names_file_that_cant_be_saved_still_adds_the_dataset(pi, env):
+    pi.routing_path.with_name("dataset-names.toml").mkdir()  # can't be replaced
+    typed = Scripted(answers=[NEW_CLIENT, "one", ""], hidden=[NEW_SECRET], names=["Study One"])
+    assert pi.run("add", typed) == 0, typed.text
+    assert NEW_CLIENT in pi.routing().projects and env.keys.read(NEW_CLIENT).client_id == NEW_CLIENT
+    assert "The name couldn't be saved, so the Upload Monitor shows the client ID." in typed.text
+    assert f"Added {NEW_CLIENT}," in typed.text
 
 
 # ---- change ----

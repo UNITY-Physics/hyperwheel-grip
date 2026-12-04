@@ -206,7 +206,7 @@ def _and_list(names: list[str]) -> str:
 def _routed_project(routing: Routing, operators_name: str | None) -> str | None:
     """The project a study's login routes to, for a study not routed yet (its images are still arriving)."""
     project = routing.project_for_login(login_from_operators_name(operators_name))
-    return project.label if project else None
+    return project.short if project else None
 
 
 def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
@@ -235,7 +235,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
     newest_done_at = None  # when the newest shown session's last file changed: for the finished transfer view
     stuck = False  # something of a shown session isn't on GRIP and isn't waiting to upload (refused, or held)
     for s in sorted(studies, key=lambda s: (s.study_date or "", s.study_time or ""), reverse=True):
-        project = routing.label(s.project) if s.project else _routed_project(routing, s.operators_name)
+        project = routing.short(s.project) if s.project else _routed_project(routing, s.operators_name)
         if project is None and s.state in ("receiving", "stable"):
             # Images still arriving from a login with no routing entry: never shown. They still count as
             # arriving, so the page never says it's safe to switch off while the scanner is sending (the first
@@ -517,7 +517,7 @@ PAGE = """<!doctype html>
   .flag.hold, .flag.alert { background:#ffeceb; color:#8a1010; }
   .flag.notice { background:#eef4ff; }
   .study-head { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:baseline; }
-  .study-title { font-weight:600; font-size:19px; }
+  .study-title { font-weight:600; font-size:19px; overflow-wrap:anywhere; }
   .meta { color:var(--sub); font-size:15px; }
   .twrap { overflow:hidden; transition:height .5s ease, opacity .5s ease; }
   @media (prefers-reduced-motion: reduce) { .twrap { transition:none; } }
@@ -548,9 +548,9 @@ PAGE = """<!doctype html>
   .seq-row > span:first-child { min-width:0; overflow-wrap:anywhere; }
   .seq-row > span:last-child { flex-shrink:0; color:var(--sub); } .seq-row > span.ok { color:var(--ok); }
   .keys { display:grid; gap:8px; }
-  .key { display:flex; justify-content:space-between; gap:12px; }
+  .key { display:flex; flex-wrap:wrap; justify-content:space-between; gap:2px 12px; }
   .key .bad { color:var(--bad); font-weight:600; } .key .ok { color:var(--ok); }
-  .key > span:first-child { flex:none; } .key > span:last-child { text-align:right; }
+  .key > span { min-width:0; overflow-wrap:anywhere; } .key > span:last-child { margin-left:auto; text-align:right; }
   footer { color:var(--sub); font-size:13px; margin:16px 4px; }
 </style>
 </head>

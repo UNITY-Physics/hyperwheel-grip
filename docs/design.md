@@ -36,6 +36,7 @@ project. A local file is deleted only once GRIP has confirmed it.
 ```
 /etc/hyperwheel/site.toml          site settings            (kept across updates)
 /etc/hyperwheel/routing.toml       login -> dataset          (kept across updates)
+/etc/hyperwheel/dataset-names.toml dataset -> name on the Upload Monitor (optional, kept across updates)
 /etc/hyperwheel/keys/<project>.json  one key per dataset, root only, mode 600
 /var/lib/hyperwheel/state.db       state of every study and file
 /var/lib/hyperwheel/stagingArea/<project>/<StudyInstanceUID>/DICOM/<SOPInstanceUID>.dcm

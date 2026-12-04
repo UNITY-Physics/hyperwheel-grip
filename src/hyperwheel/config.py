@@ -13,6 +13,12 @@ Two files, both site-specific and both kept outside the release:
   it uses the site's. Keys are not in here: they live in the key store (see
   ``keys.py``). ``hyperwheel datasets`` changes it after setup.
 
+Next to ``routing.toml``, ``dataset-names.toml`` holds each dataset's display
+name for the Upload Monitor (``hyperwheel datasets add`` and ``change`` set it).
+It's a file of its own so a release that doesn't know names still reads
+``routing.toml``. Display only: a missing or broken names file only means the
+client IDs are shown, with a warning in the log.
+
 Both are first written by ``hyperwheel setup`` from the site file (see ``sitesetup``).
 
 Unknown settings are an error, so a typo can't silently fall back to a default.
@@ -20,14 +26,17 @@ Unknown settings are an error, so a typo can't silently fall back to a default.
 
 from __future__ import annotations
 
+import logging
 import re
 import tomllib
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from .ids import is_login, is_project_name
+
+log = logging.getLogger("hyperwheel.config")
 
 SCHEMA_VERSION = 1
 MAX_CHUNK_BYTES = 64 * 1024 * 1024  # GRIP's limit per raw-file chunk
@@ -184,11 +193,20 @@ class Project:
     # The site's GRIP region, for a dataset that uses the site's address. None for one with an address of its own,
     # or on a Pi with no region yet: its store calls then go without a region prefix.
     region: str | None = None
+    # The name the Upload Monitor shows (from dataset-names.toml). None: the client ID is shown.
+    display_name: str | None = None
 
     @property
     def label(self) -> str:
-        """The dataset's name as people see it: its client ID, or the name on the Pi if none is stored."""
-        return self.client_id or self.name
+        """The dataset as messages name it: "Name (client-id)" once it has a display name, else its client ID (or
+        the name on the Pi if none is stored)."""
+        ident = self.client_id or self.name
+        return f"{self.display_name} ({ident})" if self.display_name else ident
+
+    @property
+    def short(self) -> str:
+        """The dataset as the Upload Monitor's sessions show it: its display name, else its client ID."""
+        return self.display_name or self.client_id or self.name
 
 
 @dataclass(frozen=True)
@@ -207,6 +225,11 @@ class Routing:
         """A dataset's name as people see it, also for one no longer on this Pi."""
         project = self.projects.get(name or "")
         return project.label if project else (name or "")
+
+    def short(self, name: str | None) -> str:
+        """A dataset's name on the Upload Monitor's sessions, also for one no longer on this Pi."""
+        project = self.projects.get(name or "")
+        return project.short if project else (name or "")
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -354,6 +377,62 @@ def check_url(url: object, where: str, *, test_mode: bool) -> str:
 
 
 CLIENT_ID = re.compile(r"[\x21-\x7e]{1,256}")  # printable, no spaces
+NAMES_FILE = "dataset-names.toml"
+DISPLAY_NAME_MAX = 40
+
+
+def names_path(routing_path: Path) -> Path:
+    return routing_path.with_name(NAMES_FILE)
+
+
+def display_name_problem(name: str, project: str, projects: dict[str, Project]) -> str | None:
+    """Why ``name`` can't be the display name of dataset ``project`` (its name on the Pi), or None."""
+    if not name or len(name) > DISPLAY_NAME_MAX or not name.isprintable() or name != name.strip():
+        return f"a name is 1 to {DISPLAY_NAME_MAX} letters, digits, spaces or punctuation"
+    if name.isdigit():
+        # The datasets commands pick a dataset by its number in a list: a name "2" could pick the wrong one.
+        return "a name can't be only digits, because the commands pick datasets by number"
+    return name_clash(name, project, projects)
+
+
+def name_clash(name: str, project: str, projects: dict[str, Project]) -> str | None:
+    """Which other dataset the Upload Monitor already shows as ``name`` (any case), or None."""
+    for other in projects.values():
+        if other.name != project and name.casefold() in {other.short.casefold(),
+                                                          (other.client_id or other.name).casefold()}:
+            return f"the dataset {other.label} already goes by {name}"
+    return None
+
+
+def read_names(routing_path: Path) -> dict[str, str]:
+    """The display names in dataset-names.toml, by dataset name on the Pi. Never fails: a missing file has none,
+    and a broken one is logged and has none."""
+    path = names_path(routing_path)
+    try:
+        with open(path, "rb") as f:
+            names = tomllib.load(f).get("names", {})
+        if not isinstance(names, dict):
+            raise ValueError("[names] isn't a table")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:  # TOMLDecodeError is a ValueError
+        log.warning("%s can't be read (%s). The Upload Monitor shows client IDs", path, e)
+        return {}
+    return {k: v for k, v in names.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _with_names(projects: dict[str, Project], names: dict[str, str]) -> dict[str, Project]:
+    """Each dataset with its display name, skipping any name that is invalid or already another's."""
+    out = dict(projects)
+    for name, display in names.items():
+        if name not in out:
+            continue  # a dataset no longer on this Pi
+        problem = display_name_problem(display, name, out)
+        if problem:
+            log.warning("Display name %r for %s not used: %s", display, name, problem)
+            continue
+        out[name] = replace(out[name], display_name=display)
+    return out
 
 
 def load_routing(path: Path, *, grip: GripSettings, test_mode: bool = False) -> Routing:
@@ -414,4 +493,4 @@ def load_routing(path: Path, *, grip: GripSettings, test_mode: bool = False) -> 
             client_id=client_id,
             region=grip.region if site_address else None,
         )
-    return Routing(projects=projects)
+    return Routing(projects=_with_names(projects, read_names(path)))
