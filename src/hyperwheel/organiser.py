@@ -27,7 +27,7 @@ from .dicominfo import InstanceInfo, instance_info
 from .installer import write_durably
 from .ids import login_from_operators_name, is_uid
 from .orthanc import Orthanc, OrthancError, OrthancNotFound
-from .state import Store, Study
+from .state import DONE_FILE_STATES, Store, Study
 
 # A session with no word from Orthanc for this long isn't arriving any more.
 STUCK_S = 3600
@@ -35,6 +35,9 @@ STUCK_S = 3600
 log = logging.getLogger("hyperwheel.organiser")
 
 CURSOR = "orthanc_changes"
+# + a study's id: how many of its images are on the Pi while a send arrives (those of earlier sends not yet on GRIP,
+# and each new one), so the Upload Monitor counts them live. Its files are recorded only once the send is complete.
+ARRIVED = "arrived:"
 
 
 class Organiser:
@@ -83,13 +86,14 @@ class Organiser:
             return
         study = self.store.study_by_uid(info.study_uid)
         if study is None:
-            self.store.add_study(
+            study = self.store.add_study(
                 info.study_uid, state="receiving", study_date=info.study_date, study_time=info.study_time,
                 patient_id=info.patient_id, patient_name=info.patient_name, operators_name=info.operators_name,
                 patient_sex=info.patient_sex, patient_birth_date=info.patient_birth_date,
                 last_acquisition=_iso(info.acquisition),
             )
             log.info("study %s: receiving", info.study_uid)
+            self._count_arrival(study.id, lambda: 1)
             return
         fields = {}
         if info.acquisition and (study.last_acquisition is None or _iso(info.acquisition) > study.last_acquisition):
@@ -101,9 +105,21 @@ class Organiser:
         elif study.state == "receiving":
             if fields:
                 self.store.update_study(study.id, **fields)
+            self._count_arrival(study.id, lambda: self.store.cursor(f"{ARRIVED}{study.id}") + 1)
         else:
             self.store.move_study(study.id, "receiving", **fields)
             log.info("study %s: more images arrived. Receiving again", info.study_uid)
+            self._count_arrival(study.id, lambda: 1 + sum(
+                f.state not in DONE_FILE_STATES for f in self.store.files(study.id, kind="dicom")))
+
+    def _count_arrival(self, study_id: int, count: Callable[[], int]) -> None:
+        """Set a study's count of arrived images for the Upload Monitor. Display only: a failure is logged and never
+        stops the change being handled, so staging and uploads go on."""
+        try:
+            self.store.set_cursor(f"{ARRIVED}{study_id}", count())
+        except Exception as e:
+            log.warning("study id %d: the count of arrived images wasn't updated (%s). The Upload Monitor may show "
+                        "a lower count until the images are recorded", study_id, e)
 
     def _uids_ok(self, info: InstanceInfo, instance_id: str) -> bool:
         if is_uid(info.study_uid) and is_uid(info.sop_uid) and is_uid(info.series_uid):
@@ -264,6 +280,11 @@ class Organiser:
                 # Nothing of this study is left on the Pi; keep no patient data either.
                 self.store.move_study(study.id, "archived", patient_id=None, patient_name=None, patient_sex=None,
                                       patient_birth_date=None)
+        try:  # display only, so a failure never stops the rest of housekeeping
+            self.store.delete_cursors(ARRIVED, keep={f"{ARRIVED}{s.id}" for s in self.store.studies(
+                states=("receiving", "stable", "checking"))})
+        except Exception as e:
+            log.warning("old counts of arrived images weren't removed (%s). Tried again at the next housekeeping", e)
         for study in self.store.studies(states=("receiving", "stable")):  # stable: an earlier try broke off
             routed = study.project or self.routing.project_for_login(login_from_operators_name(study.operators_name))
             if routed and self.clock() - study.updated_at > STUCK_S:
