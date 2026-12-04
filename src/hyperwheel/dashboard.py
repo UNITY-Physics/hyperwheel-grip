@@ -756,11 +756,11 @@ function sequences(st) {
   det.addEventListener("toggle", () => { if (det.open) openLists.add(st.id); else openLists.delete(st.id); });
   det.appendChild(el("summary", "", "Show sequences"));
   const lists = el("div", "seq-lists");
-  if (st.series.length) lists.appendChild(seqList("DICOM series", st.series.map(x => [
-    (x.number ? x.number + " " : "") + (x.description || "(no description)"),
-    x.on_grip + "/" + x.total + " on GRIP", x.total > 0 && x.on_grip === x.total])));
-  if (st.rrdf_files.length) lists.appendChild(seqList("RRDF files", st.rrdf_files.map(x => [
-    x.name, x.on_grip ? "On GRIP" : "Not on GRIP yet", x.on_grip])));
+  // A series is on GRIP once all its files are, and says so in the RRDF rows' words.
+  const row = (name, done) => [name, done ? "On GRIP" : "Not on GRIP yet", done];
+  if (st.series.length) lists.appendChild(seqList("DICOM series", st.series.map(x => row(
+    (x.number ? x.number + " " : "") + (x.description || "(no description)"), x.total > 0 && x.on_grip === x.total))));
+  if (st.rrdf_files.length) lists.appendChild(seqList("RRDF files", st.rrdf_files.map(x => row(x.name, x.on_grip))));
   det.appendChild(lists);
   return det;
 }

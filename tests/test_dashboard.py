@@ -491,6 +491,9 @@ def test_show_sequences_stays_open_across_the_refresh_and_is_closed_at_first():
     script = dashboard.SCRIPT
     assert 'el("details", "seq")' in script and "det.open = openLists.has(st.id)" in script
     assert "openLists.add(st.id)" in script and "openLists.delete(st.id)" in script
+    # A DICOM series reads like an RRDF file: "On GRIP" or "Not on GRIP yet", never a count.
+    assert 'const row = (name, done) => [name, done ? "On GRIP" : "Not on GRIP yet", done];' in script
+    assert 'x.total > 0 && x.on_grip === x.total))))' in script and '"/" + x.total' not in script
 
 
 def test_an_odd_series_number_never_breaks_the_page(env):
