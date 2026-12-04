@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import stat
 from pathlib import Path
@@ -426,7 +427,7 @@ def test_generated_passwords_are_three_readable_chunks_of_about_49_bits():
     assert len(made) == 2000
     assert all(passwords.PATTERN.fullmatch(p) for p in made)
     assert all(not set(p) & set("lcqwxy0123456789") for p in made)
-    assert 49 <= passwords.bits() < 50
+    assert 49 <= passwords.CHUNKS * math.log2(len(passwords.CONSONANTS) ** 3 * len(passwords.VOWELS) ** 2) < 50
     assert passwords.PATTERN.fullmatch("borak-kefim-tumos")
 
 
@@ -499,10 +500,9 @@ def test_hotspot_routing_is_on_unless_the_site_file_turns_it_off(pi):
 
 def test_setup_syncs_each_folder_it_writes_into(pi, monkeypatch):
     """A power cut right after setup must not undo a rename: site.toml, routing.toml, the hotspot, the sudo rule."""
-    from hyperwheel import installer, sitesetup
+    from hyperwheel import installer
     synced = []
-    monkeypatch.setattr(sitesetup, "sync_folder", synced.append)
-    monkeypatch.setattr(installer, "sync_folder", synced.append)
+    monkeypatch.setattr(installer, "sync_folder", synced.append)  # setup writes through installer.write_durably
     typed = Scripted(answers=[*template_lines(), "yes", DM_PW, "no"], hidden=[SCANNER_PW])
     setup, _ = make(pi, typed)
     assert setup.main() == 0, typed.text

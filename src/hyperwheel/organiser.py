@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -25,6 +24,7 @@ from pathlib import Path
 from . import checks
 from .config import Project, Routing, SiteConfig
 from .dicominfo import InstanceInfo, instance_info
+from .installer import write_durably
 from .ids import login_from_operators_name, is_uid
 from .orthanc import Orthanc, OrthancError, OrthancNotFound
 from .state import Store, Study
@@ -283,21 +283,5 @@ def _iso(when) -> str | None:
 
 
 def _write_durably(path: Path, data: bytes) -> None:
-    """Write to a temporary name, sync, then rename into place."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.part")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
-    try:
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    dir_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    write_durably(path, data, 0o640)

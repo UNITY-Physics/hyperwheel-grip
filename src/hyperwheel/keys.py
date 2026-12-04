@@ -86,22 +86,9 @@ class KeyStore:
 
     def write(self, project: str, creds: Credentials) -> Path:
         """Store a key: written to a temporary file with mode 600, synced, then renamed into place."""
+        from .installer import write_durably
         path = self.path(project)
-        tmp = path.with_name(f".{path.name}.tmp")
-        body = json.dumps({"client_id": creds.client_id, "client_secret": creds.client_secret}).encode()
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, body)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-        dir_fd = os.open(self.directory, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        write_durably(path, json.dumps({"client_id": creds.client_id, "client_secret": creds.client_secret}), 0o600)
         return path
 
 

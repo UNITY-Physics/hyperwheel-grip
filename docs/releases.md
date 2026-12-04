@@ -554,7 +554,10 @@ There are **two release-signing keys**: `release-signer-1`, used for every
 release, and `release-signer-2`, a backup kept offline in the release
 signer's password manager, for when the first can't be used. A release signed
 by either is accepted. Pis get the backup key only with an image that lists
-it, since an update never changes a Pi's list.
+it, since an update never changes a Pi's list. To sign with the backup key,
+save it from the password manager to a file on the Mac (mode 600) and use
+each signing command in this document with `-f` naming that file instead of
+`~/.ssh/hyperwheel-release`. Nothing else changes.
 
 ## On the Pi
 

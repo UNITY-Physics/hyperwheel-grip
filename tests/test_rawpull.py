@@ -443,6 +443,37 @@ def test_a_different_file_with_the_same_name_is_still_a_clash(env, scanner):
     assert (folder / PHANTOM_RAW[0]).read_bytes() == b"something else"  # never overwritten
 
 
+def test_a_full_size_file_another_row_owns_is_still_a_clash(env, scanner):
+    uid = phantom_study(env)
+    data = raw(scanner, FOLDER, PHANTOM_RAW[0])
+    study = env.store.study_by_uid(uid)
+    final = env.site.staging_dir / study.project / uid / "RRDF" / PHANTOM_RAW[0]
+    final.parent.mkdir(parents=True, exist_ok=True)
+    final.write_bytes(data)
+    env.store.add_file(kind="rrdf", name=PHANTOM_RAW[0], state="pulled", study_id=study.id,
+                       scanner_folder="rrdf_20261027_090000", path=str(final), size=len(data))
+    p = puller(env, scanner)
+    p.pull_once()
+    p.pull_once()
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "seen"  # not taken as this pull's own
+    assert [fl for fl in env.store.open_flags() if fl.code == "RAW_NAME_CLASH"]
+
+
+def test_recording_an_interrupted_pull_clears_its_earlier_clash_flag(env, scanner):
+    uid = phantom_study(env)
+    data = raw(scanner, FOLDER, PHANTOM_RAW[0])
+    p = puller(env, scanner)
+    p.pull_once()
+    study = env.store.study_by_uid(uid)
+    final = env.site.staging_dir / study.project / uid / "RRDF" / PHANTOM_RAW[0]
+    final.parent.mkdir(parents=True, exist_ok=True)
+    final.write_bytes(data)  # put in place before a restart, as an older release then flagged it
+    env.store.raise_flag("RAW_NAME_CLASH", "clash", level="alert", ref=f"{FOLDER}/{PHANTOM_RAW[0]}")  # as _pull does
+    p.pull_once()
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[0]).state == "pulled" and scanner.reads == []
+    assert not [fl for fl in env.store.open_flags() if fl.code == "RAW_NAME_CLASH"]
+
+
 # ---- when the scanner is read ------------------------------------------------------------------------------
 
 
@@ -559,6 +590,33 @@ def test_an_archived_session_isnt_listed_again_without_more_dicom(env, scanner):
         p.pull_once()
     assert scanner.attempts == tries and scanner.reads == []
     assert env.store.files(kind="rrdf") == [] and env.store.study(study.id).state == "archived"
+
+
+def test_a_second_part_sent_after_archiving_is_listed_again(env, scanner):
+    """More DICOM for an archived session brings it back, and its folder is listed for that send."""
+    uid = phantom_study(env, series=PHANTOM_SERIES[:3])
+    raw(scanner, FOLDER, PHANTOM_RAW[1])
+    p = puller(env, scanner)
+    p.pull_once()
+    p.pull_once()
+    env.uploader().run_once()
+    env.advance(8 * 86400)
+    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).housekeeping()
+    assert env.store.study_by_uid(uid).state == "archived"
+    logins = scanner.connections
+
+    raw(scanner, FOLDER, PHANTOM_RAW[5])
+    _, data = make_dicom(uid, generate_uid(), acq="134807", description="FLAIR ISO", operators="site_a/sandbox",
+                         study_time="132802")
+    env.orthanc.receive(data)
+    env.orthanc.stable(uid)
+    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).follow()
+    env.uploader().run_once()
+    for _ in range(4):
+        env.advance(15)
+        p.pull_once()
+    assert scanner.connections == logins + 2  # the usual two listings for the send, then none
+    assert env.store.rrdf_file(FOLDER, PHANTOM_RAW[5]).state == "pulled"
 
 
 def test_a_file_that_cant_be_fetched_doesnt_keep_the_pi_logging_in(env, scanner):

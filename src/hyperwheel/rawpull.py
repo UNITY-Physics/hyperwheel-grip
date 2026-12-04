@@ -57,6 +57,8 @@ from typing import BinaryIO, Protocol
 from .config import SiteConfig
 from .dicominfo import parse_datetime
 from .ids import is_rrdf_name, rrdf_folder_time
+from .installer import sync_folder
+from .release import sha256_file
 from .state import File, Store, Study
 
 log = logging.getLogger("hyperwheel.rawpull")
@@ -261,7 +263,7 @@ class RawPuller:
                 return  # a different file of that name is already there: it stays held and flagged
         else:
             os.link(src, dest)  # never overwrites
-            _fsync_dir(directory)
+            sync_folder(directory)
         self.store.move_file(row.id, "pulled", study_id=study.id, path=str(dest))
         self.store.clear_flags("UNASSIGNED_RAW", file_id=row.id)
         self.store.clear_flags("RAW_FILE_UNASSIGNED", study_id=study.id)
@@ -271,7 +273,7 @@ class RawPuller:
             report.pulled += 1
         log.info("RRDF file %s: held by an earlier release, now with study %s", row.name, study.study_uid)
         src.unlink(missing_ok=True)
-        _fsync_dir(src.parent)
+        sync_folder(src.parent)
         for folder in (src.parent, src.parent.parent):  # _unassigned/<scanner folder>, then _unassigned
             if folder.name and folder != self.site.staging_dir and folder.is_dir() and not any(folder.iterdir()):
                 folder.rmdir()
@@ -292,7 +294,7 @@ class RawPuller:
         final = directory / row.name
         if final.exists() and self._own_interrupted_pull(final, row, study):
             # A power cut came between putting the file in place and recording it: record it now.
-            self.store.move_file(row.id, "pulled", study_id=study.id, path=str(final), sha256=_sha256(final))
+            self.store.move_file(row.id, "pulled", study_id=study.id, path=str(final), sha256=sha256_file(final))
             self.store.clear_flags("RAW_NAME_CLASH", ref=f"{folder}/{row.name}")
             report.pulled += 1
             log.info("RRDF file %s: already fetched for study %s before a restart, now recorded", row.name,
@@ -320,7 +322,7 @@ class RawPuller:
             os.link(part, final)  # never overwrites
         finally:
             part.unlink(missing_ok=True)
-        _fsync_dir(directory)
+        sync_folder(directory)
 
         sha = digest.hexdigest()
         self.store.move_file(row.id, "pulled", study_id=study.id, path=str(final), sha256=sha)
@@ -338,22 +340,6 @@ class RawPuller:
         if final.stat().st_size != row.size:
             return False
         return not any(f.path == str(final) and f.id != row.id for f in self.store.files(study.id, kind="rrdf"))
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while block := fh.read(_BLOCK):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _fsync_dir(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 class SshScanner:
@@ -507,10 +493,6 @@ class ScpReader:
             if len(line) > 4096:
                 raise ScannerError("unexpected answer from scp on the scanner")
         return bytes(line[:-1])
-
-    @property
-    def size(self) -> int:
-        return self._left
 
     def read(self, n: int) -> bytes:
         if self._left == 0:

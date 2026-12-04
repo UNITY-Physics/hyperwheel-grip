@@ -57,7 +57,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from .installer import Layout, _atomic_link, sync_folder
+from .installer import Layout, _atomic_link, sync_folder, write_durably
 from .release import (CHANNELS, CHANNEL_FILE, CHANNEL_SIGNATURE, MANIFEST, RETIRED_CHANNELS, Channel, ReleaseError,
                       sha256_file, verify_channel, verify_release, version_key)
 
@@ -317,15 +317,10 @@ class Updater:
         return f"{up_to_date}. OS updates installed ({names}): restarting the Pi to use them"
 
     def os_failed(self) -> dict[str, str]:
-        try:
-            return json.loads(self.paths.os_failed.read_text())
-        except (OSError, ValueError):
-            return {}
+        return _read_json(self.paths.os_failed)
 
     def _os_failed(self, version: str, why: str) -> None:
-        failed = self.os_failed()
-        failed[version] = why
-        _write(self.paths.os_failed, json.dumps(failed, indent=2, sort_keys=True) + "\n")
+        _note_failed(self.paths.os_failed, version, why)
 
     # ---- 2. the channel file -------------------------------------------------------------
 
@@ -579,21 +574,13 @@ class Updater:
             return ""
 
     def hold_reason(self) -> str:
-        try:
-            return json.loads(self.paths.hold.read_text()).get("reason") or "no reason given"
-        except (OSError, ValueError):
-            return "no reason given"
+        return _read_json(self.paths.hold).get("reason") or "no reason given"
 
     def failed_versions(self) -> dict[str, str]:
-        try:
-            return json.loads(self.paths.failed.read_text())
-        except (OSError, ValueError):
-            return {}
+        return _read_json(self.paths.failed)
 
     def _failed(self, version: str, why: str) -> None:
-        failed = self.failed_versions()
-        failed[version] = why
-        _write(self.paths.failed, json.dumps(failed, indent=2, sort_keys=True) + "\n")
+        _note_failed(self.paths.failed, version, why)
 
     def _status(self, result: str, admin: str | None = None) -> None:
         log.info("Update check: %s", result)
@@ -625,14 +612,25 @@ class Updater:
                 shutil.rmtree(item) if item.is_dir() else item.unlink()
 
 
+def _read_json(path: Path) -> dict:
+    """A small record the updater keeps (failed versions, a hold), or {} if it's missing or unreadable."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _note_failed(path: Path, version: str, why: str) -> None:
+    failed = _read_json(path)
+    failed[version] = why
+    _write(path, json.dumps(failed, indent=2, sort_keys=True) + "\n")
+
+
 def hold_text(paths: Paths) -> str | None:
     """What the Upload Monitor and the doctor say about a hold, or None."""
     if not paths.hold.exists():
         return None
-    try:
-        hold = json.loads(paths.hold.read_text())
-    except (OSError, ValueError):
-        hold = {}
+    hold = _read_json(paths.hold)
     reason = f": {hold['reason']}" if hold.get("reason") else ""
     return f"Updates are on hold since {hold.get('since', '?')}{reason}. Release it with 'hyperwheel update release-hold'."
 
@@ -724,20 +722,7 @@ def _is_version(name: str) -> bool:
     return True
 
 
-def _write(path: Path, text: str) -> None:
-    """Replace the file in one step, on disk before this returns, so a power cut leaves the old or the new one."""
-    tmp = path.with_name(f".{path.name}.new")
-    with open(tmp, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.chmod(0o644)
-    os.replace(tmp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+_write = write_durably  # replaced in one step, on disk before this returns
 
 
 # ---- the live Pi ---------------------------------------------------------------------------
@@ -869,10 +854,6 @@ def admin_check(layout: Layout, base_url: str) -> str:
     return line
 
 
-def cli_is_admin() -> bool:
-    from .cli import is_admin
-    return is_admin()
-
 
 def start_service() -> None:
     """Run one check in hyperwheel-update.service and wait for it to finish."""
@@ -902,7 +883,8 @@ def main(argv: list[str], paths: Paths | None = None) -> int:
         current = Updater(paths, "", "", Pi()).current_version()
         print(f"Release: {current or 'none'}" + (" (on hold)" if paths.hold.exists() else ""))
         print(f"Last check: {s.get('checked_at', '-')}, channel {s.get('channel', '-')}: {s['result']}")
-        if s.get("admin") and cli_is_admin():
+        from .cli import is_admin
+        if s.get("admin") and is_admin():
             print(f"{s['admin'][:1].upper()}{s['admin'][1:]}")
         return 0
     if os.geteuid() != 0 and paths.layout.root == Path("/"):

@@ -141,7 +141,7 @@ def test_only_an_https_address_is_taken(pi, typed_url):
     before = pi.files()
     typed = Scripted(answers=[typed_url])
     assert pi.run(typed) == 1
-    assert pi.files() == before and "isn't an address starting https://" in typed.text
+    assert pi.files() == before and "isn't a GRIP address. It starts with https://" in typed.text
 
 
 def test_enter_or_the_same_address_keeps_it(pi, env):

@@ -294,6 +294,13 @@ def test_a_wrong_password_says_how_long_to_wait_and_gives_no_cookie(site):
     assert r.status == 429 and b"Too many tries." in page
 
 
+def test_the_sign_in_reply_never_sends_you_to_another_site(site):
+    port, _ = site
+    for target in ("/\t/elsewhere.example", "//elsewhere.example", "/ui/\r\nSet-Cookie: x=1"):
+        r, _ = sign_in(port, target=target)
+        assert r.status == 303 and r.getheader("Location") == "/ui/app/", target
+
+
 def test_signed_in_it_reads_and_downloads_with_orthancs_own_login(site, caplog):
     port, orthanc = site
     r, _ = sign_in(port, target="/ui/app/#/studies")

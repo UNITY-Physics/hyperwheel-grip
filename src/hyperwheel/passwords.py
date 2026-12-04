@@ -10,7 +10,6 @@ always generated, never chosen, so that holds for every one.
 
 from __future__ import annotations
 
-import math
 import re
 import secrets
 
@@ -28,11 +27,6 @@ def chunk(choice=secrets.choice) -> str:
 
 def readable(choice=secrets.choice) -> str:
     return "-".join(chunk(choice) for _ in range(CHUNKS))
-
-
-def bits() -> float:
-    per_chunk = len(CONSONANTS) ** 3 * len(VOWELS) ** 2
-    return CHUNKS * math.log2(per_chunk)
 
 
 def same(typed: str, password: str) -> bool:

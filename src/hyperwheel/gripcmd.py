@@ -153,7 +153,8 @@ class GripAddress:
         try:
             return check_url(typed, "", test_mode=self.site.test_mode)
         except ConfigError:
-            raise Stop(f"{typed} isn't an address starting https://. Nothing was changed.") from None
+            raise Stop(f"{typed} isn't a GRIP address. It starts with https://, and a port after the name is a "
+                       "number. Nothing was changed.") from None
 
     def _following(self) -> tuple[list[Project], list[Project]]:
         """The datasets that use the site's address, and those with an address of their own."""

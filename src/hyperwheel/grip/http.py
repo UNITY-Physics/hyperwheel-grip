@@ -134,7 +134,7 @@ class Http:
                 token = self.tokens.get()
             except Transient as e:
                 last, no_answer, retry_after = str(e), e.no_answer, None
-                self._wait(attempt, attempts, self._backoff(attempt), f"{method} {path}: {last}")
+                self._wait(attempt, attempts, self.backoff(attempt), f"{method} {path}: {last}")
                 continue
             h = dict(headers or {})
             h["Authorization"] = f"Bearer {token}"
@@ -144,7 +144,7 @@ class Http:
                 r = self.session.request(method, url, headers=h, timeout=timeout, **kw)
             except (requests.ConnectionError, requests.Timeout) as e:
                 last, no_answer, retry_after = f"no answer ({type(e).__name__})", True, None
-                self._wait(attempt, attempts, self._backoff(attempt), f"{method} {path}: {last}")
+                self._wait(attempt, attempts, self.backoff(attempt), f"{method} {path}: {last}")
                 continue
 
             if r.status_code == 401:
@@ -157,12 +157,12 @@ class Http:
                 continue
             if r.status_code in (429, 503):
                 last, no_answer, retry_after = f"HTTP {r.status_code}", False, self._retry_after(r)
-                wait = retry_after if retry_after is not None else self._backoff(attempt)
+                wait = retry_after if retry_after is not None else self.backoff(attempt)
                 self._wait(attempt, attempts, wait, f"{method} {path}: {last}")
                 continue
             if r.status_code >= 500:
                 last, no_answer, retry_after = f"HTTP {r.status_code}", False, None
-                self._wait(attempt, attempts, self._backoff(attempt), f"{method} {path}: {last}")
+                self._wait(attempt, attempts, self.backoff(attempt), f"{method} {path}: {last}")
                 continue
             return r
         tries = f", after {attempts} tries" if attempts > 1 else ""
@@ -184,8 +184,5 @@ class Http:
         return max(0.0, min(value, self.settings.max_retry_after_s))
 
     def backoff(self, attempt: int) -> float:
-        return self._backoff(attempt)
-
-    def _backoff(self, attempt: int) -> float:
         base = min(self.settings.backoff_max_s, self.settings.backoff_base_s * 2 ** (attempt - 1))
         return base * (0.5 + self.rng())

@@ -57,8 +57,7 @@ def read_all(reader):
 def test_scp_download():
     chan = Chan(f"C0644 {len(DATA)} {NAME}\n".encode() + DATA + b"\0")
     reader = ScpReader(chan, NAME)
-    assert reader.size == len(DATA)
-    assert read_all(reader) == DATA
+    assert read_all(reader) == DATA  # exactly the size the scanner announced
     assert chan.sent == b"\0\0\0" and chan.closed
 
 

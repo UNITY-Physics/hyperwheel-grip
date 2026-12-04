@@ -295,9 +295,7 @@ def load_site(path: Path) -> SiteConfig:
     if urlsplit(orthanc.url).hostname not in _LOCAL_HOSTS:
         raise ConfigError(f"{where} [orthanc].url must point at this machine")
     dashboard = _section(DashboardSettings, data.get("dashboard", {}), f"{where} [dashboard]")
-    hotspot = _section(HotspotSettings, data.get("hotspot", {}), f"{where} [hotspot]")
-    if not isinstance(hotspot.routing, bool):
-        raise ConfigError(f"{where} [hotspot].routing must be true or false")
+    hotspot = _section(HotspotSettings, data.get("hotspot", {}), f"{where} [hotspot]")  # checks routing is a bool
     if "grip" not in data:
         raise ConfigError(f"{where}: the [grip] section (GRIP's api_base_url and token_url) is required")
     grip_data = data["grip"]
