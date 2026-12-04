@@ -261,7 +261,7 @@ class Installer:
             path.parent.mkdir(parents=True, exist_ok=True)
             write_durably(path, text.replace("@USER@", self.service_user))
         self.say("Systemd units: written (hyperwheel, hyperwheel-dashboard, hyperwheel-connect, hyperwheel-viewer, "
-                 "hyperwheel-firewall, hyperwheel-update and its timer, Orthanc's settings drop-in).")
+                 "hyperwheel-firewall, hyperwheel-update with its check script and timer, Orthanc's settings drop-in).")
         # The hyperwheel command (status, doctor, update ...), always the current release's.
         command = self.layout.p("/usr/local/bin/hyperwheel")
         command.parent.mkdir(parents=True, exist_ok=True)
@@ -670,6 +670,79 @@ def orthanc_json(plugins: list[str]) -> dict:
     }
 
 
+# What hyperwheel-update.service runs. It isn't in a release, so a current release too damaged to run its own update
+# check (a power cut during a switch before 0.1.26, a failing card) still falls back to the previous one.
+UPDATE_CHECK = r"""#!/bin/sh
+# Hyperwheel's update check, written by Hyperwheel's installer. HYPERWHEEL_ROOT is for tests only.
+root=${HYPERWHEEL_ROOT:-}
+opt=$root/opt/hyperwheel
+state=$root/var/lib/hyperwheel-update
+broken=$state/current-broken
+mkdir -p "$state"
+# An import of what the check runs, not just "did it run": an emptied file runs and does nothing. The error,
+# which names the damaged file, goes to the journal.
+if "$opt/current/venv/bin/python" -c "from hyperwheel.__main__ import main; from hyperwheel.updater import main, Updater" >/dev/null; then
+    rm -f "$broken"
+    exec "$opt/current/venv/bin/python" -m hyperwheel update check
+fi
+current=$(basename "$(readlink "$opt/current")")
+previous=$(basename "$(readlink "$opt/previous")")
+n=$(cat "$broken" 2>/dev/null)
+case $n in ''|*[!0-9]*) n=0 ;; esac
+n=$((n + 1))
+echo "$n" >"$broken"
+if [ "$n" -lt 2 ]; then
+    echo "Release $current can't run its update check. If it still can't at the next check, the Pi goes back to $previous."
+    exit 1
+fi
+if [ -e "$root/etc/hyperwheel/update-hold" ]; then
+    echo "ALERT: release $current can't run its update check. The Pi is on hold, so it stays on $current."
+    exit 1
+fi
+if [ -z "$previous" ] || [ "$previous" = "$current" ] ||
+        ! "$opt/previous/venv/bin/python" -c "from hyperwheel.__main__ import main; from hyperwheel.updater import main, Updater" \
+            >/dev/null 2>&1; then
+    echo "ALERT: release $current can't run its update check, and there is no working release to go back to."
+    exit 1
+fi
+echo "ALERT: release $current can't run its update check (its files may be damaged). Going back to $previous."
+# Recorded as failed first: after a power cut past the switch, $previous's updater mustn't install it again.
+python3 -c '
+import fcntl, json, os, subprocess, sys
+state, version, why = sys.argv[1:4]
+path = os.path.join(state, "failed.json")
+try:
+    failed = json.load(open(path))
+except (OSError, ValueError):
+    failed = {}
+failed = failed if isinstance(failed, dict) else {}
+failed[version] = why
+tmp = os.path.join(state, ".failed.json.new")
+with open(tmp, "w") as f:
+    f.write(json.dumps(failed, indent=2, sort_keys=True) + "\n")
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp, path)
+folder = os.open(state, os.O_RDONLY)
+os.fsync(folder)
+os.close(folder)
+with open(os.path.join(state, ".installing"), "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)  # what the updater holds while it installs: hyperwheel datasets waits
+    sys.exit(subprocess.call(sys.argv[4:]))
+' "$state" "$current" "it couldn't run its update check, so the Pi went back to $previous" \
+    sh "$opt/releases/$previous/release/install.sh" --signers "$root/etc/hyperwheel/release_allowed_signers" \
+    --service-user @USER@
+code=$?
+if [ "$(basename "$(readlink "$opt/current")")" != "$previous" ]; then
+    echo "ALERT: going back to $previous didn't work (exit $code). It's tried again at the next check."
+    exit 1
+fi
+rm -f "$broken"
+echo "Back on $previous. Release $current won't be tried again."
+exec "$opt/current/venv/bin/python" -m hyperwheel update check
+"""
+
+
 UNITS = {
     "hyperwheel.service": """[Unit]
 Description=Hyperwheel: scanner to GRIP uploads
@@ -796,10 +869,12 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/opt/hyperwheel/current/venv/bin/hyperwheel update check
+# Through a script outside the releases: a release too damaged to run its own check still falls back.
+ExecStart=/bin/sh /etc/systemd/system/hyperwheel-update-check.sh
 # It waits until the Pi is idle, up to 5 hours, before installing.
 TimeoutStartSec=8h
 """,
+    "hyperwheel-update-check.sh": UPDATE_CHECK,
     "hyperwheel-update.timer": """[Unit]
 Description=Hyperwheel: update check every 6 hours
 

@@ -763,3 +763,158 @@ def test_after_a_power_cut_the_checks_wait_until_the_pi_is_idle(pi):
     assert pi.installs == ["0.1.3"] and pi.current() == "0.1.3"
     pi.pi.busy_until = 0
     assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3 (checked again after a restart)"
+
+
+def test_a_folder_in_releases_not_named_as_a_version_does_not_crash_the_prune(pi):
+    for v in ("0.1.9", "0.1.10"):
+        pi.have(v)
+    (pi.layout.releases / "copy-of-0.1.9").mkdir()
+    pi.publish("0.1.12")
+    assert pi.updater().check() == "updated: 0.1.10 -> 0.1.12"
+    assert sorted(p.name for p in pi.layout.releases.iterdir()) == ["0.1.10", "0.1.12", "copy-of-0.1.9"]
+
+
+def test_os_updates_log_what_dpkg_says(monkeypatch, caplog):
+    class Done:
+        returncode, stdout, stderr = 0, "", ""
+
+    class Dpkg(Done):
+        stdout = "Setting up openssl (3.5.4-1) ..."
+    monkeypatch.setattr(up.subprocess, "run", lambda cmd, **kw: Dpkg() if cmd[0] == "dpkg" else Done())
+    caplog.set_level("INFO", logger="hyperwheel.updater")
+    assert up.install_os_packages(["debs/openssl.deb"]) == 0
+    assert "Setting up openssl" in caplog.text
+
+
+# ---- the update-check script: a current release too damaged to run its own check ---------------------------
+
+
+class Damaged:
+    """A scratch Pi for the script hyperwheel-update.service runs. Its releases are fake: their python exits 0 (it
+    imports) or 1 (damaged) and records what it was asked to run, and their install.sh switches current."""
+
+    def __init__(self, tmp: Path):
+        from hyperwheel.installer import UNITS
+        self.root = tmp / "pi"
+        self.opt = self.root / "opt/hyperwheel"
+        self.state = self.root / "var/lib/hyperwheel-update"
+        (self.root / "etc/hyperwheel").mkdir(parents=True)
+        self.script = tmp / "hyperwheel-update-check.sh"
+        self.script.write_text(UNITS["hyperwheel-update-check.sh"].replace("@USER@", "hyperwheel"))
+        self.ran = tmp / "ran"
+
+    def release(self, version: str, *, works: bool) -> None:
+        folder = self.opt / "releases" / version
+        (folder / "venv/bin").mkdir(parents=True, exist_ok=True)
+        (folder / "release").mkdir(exist_ok=True)
+        self.works(version, works)
+        (folder / "release/install.sh").write_text(
+            f'echo "install {version} $*" >>"{self.ran}"\n'
+            # Run through the previous link, the installer would flip it under itself part-way through.
+            f'case "$0" in */previous/*) echo "run through the previous link" >>"{self.ran}" ;; esac\n'
+            f'cd "{self.opt}" && ln -sfn "$(readlink current)" previous && ln -sfn releases/{version} current\n')
+
+    def works(self, version: str, works: bool) -> None:
+        python = self.opt / "releases" / version / "venv/bin/python"
+        python.write_text(f'#!/bin/sh\n[ "$1" = -m ] && echo "{version} $*" >>"{self.ran}"\nexit {0 if works else 1}\n')
+        python.chmod(0o755)
+
+    def link(self, name: str, version: str) -> None:
+        (self.opt / name).unlink(missing_ok=True)
+        (self.opt / name).symlink_to(f"releases/{version}")
+
+    def check(self) -> subprocess.CompletedProcess:
+        return subprocess.run(["sh", str(self.script)], capture_output=True, text=True,
+                              env={**os.environ, "HYPERWHEEL_ROOT": str(self.root)})
+
+    def runs(self) -> list[str]:
+        return self.ran.read_text().splitlines() if self.ran.exists() else []
+
+    def current(self) -> str:
+        return Path(os.readlink(self.opt / "current")).name
+
+
+@pytest.fixture
+def damaged(tmp_path):
+    d = Damaged(tmp_path)
+    for v in ("0.1.27", "0.1.28"):
+        d.release(v, works=True)
+    d.link("previous", "0.1.27")
+    d.link("current", "0.1.28")
+    return d
+
+
+def test_a_working_release_runs_its_own_update_check(damaged):
+    assert damaged.check().returncode == 0 and damaged.runs() == ["0.1.28 -m hyperwheel update check"]
+    assert not (damaged.state / "current-broken").exists()
+
+
+def test_a_damaged_release_falls_back_to_the_previous_one_after_two_checks_in_a_row(damaged):
+    damaged.works("0.1.28", False)
+    first = damaged.check()
+    assert first.returncode == 1 and damaged.runs() == [] and damaged.current() == "0.1.28"
+    second = damaged.check()
+    assert "ALERT: release 0.1.28 can't run its update check" in second.stdout
+    assert damaged.current() == "0.1.27"
+    assert damaged.runs() == [
+        f"install 0.1.27 --signers {damaged.root}/etc/hyperwheel/release_allowed_signers --service-user hyperwheel",
+        "0.1.27 -m hyperwheel update check"]  # then the release put back runs the check
+    failed = json.loads((damaged.state / "failed.json").read_text())
+    assert "went back to 0.1.27" in failed["0.1.28"]
+    assert not (damaged.state / "current-broken").exists()
+
+
+def test_a_check_that_works_in_between_starts_the_count_again(damaged):
+    damaged.works("0.1.28", False)
+    damaged.check()
+    damaged.works("0.1.28", True)
+    assert damaged.check().returncode == 0 and not (damaged.state / "current-broken").exists()
+    damaged.works("0.1.28", False)
+    damaged.check()
+    assert damaged.current() == "0.1.28"  # one failed check again, not two in a row
+
+
+def test_a_damaged_release_with_no_working_one_to_go_back_to_only_alerts(damaged):
+    damaged.works("0.1.28", False)
+    damaged.works("0.1.27", False)
+    damaged.check()
+    second = damaged.check()
+    assert second.returncode == 1 and "no working release to go back to" in second.stdout
+    assert damaged.current() == "0.1.28" and damaged.runs() == [] and not (damaged.state / "failed.json").exists()
+
+
+def test_the_scripts_messages_follow_the_wording_rules():
+    from hyperwheel.installer import UNITS
+    said = [line for line in UNITS["hyperwheel-update-check.sh"].splitlines() if line.strip().startswith("echo \"")
+            and not line.strip().startswith('echo "$n"')]
+    assert len(said) == 6 and not any(";" in line for line in said)
+
+
+def test_a_damaged_release_on_hold_stays(damaged):
+    damaged.works("0.1.28", False)
+    (damaged.root / "etc/hyperwheel/update-hold").write_text("{}\n")
+    damaged.check()
+    second = damaged.check()
+    assert "on hold" in second.stdout and damaged.current() == "0.1.28" and damaged.runs() == []
+
+
+def test_the_probe_catches_an_emptied_module_the_check_needs(tmp_path):
+    """python -m hyperwheel runs __main__.py: emptied by a power cut, it runs and does nothing, so the script's
+    probe must import what the check runs, not just the updater."""
+    import re
+    import shutil
+    import sys
+
+    from hyperwheel.installer import UNITS
+    probe = re.search(r'python" -c "([^"]+)"', UNITS["hyperwheel-update-check.sh"]).group(1)
+    src = Path(__file__).resolve().parents[1] / "src" / "hyperwheel"
+    results = {}
+    for emptied in (None, "__main__.py", "updater.py", "dashboard.py"):
+        site = tmp_path / (emptied or "intact")
+        shutil.copytree(src, site / "hyperwheel")
+        if emptied:
+            (site / "hyperwheel" / emptied).write_text("")
+        run = subprocess.run([sys.executable, "-c", probe], capture_output=True,
+                             env={**os.environ, "PYTHONPATH": str(site)})
+        results[emptied] = run.returncode
+    assert results[None] == 0 and all(results[name] != 0 for name in results if name)
