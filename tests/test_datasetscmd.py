@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from conftest import PROJECT
@@ -917,11 +919,33 @@ def test_every_prompt_takes_backspace_as_erasing(monkeypatch, typed, saved):
     assert hasattr(datasetscmd, "readline")  # line editing for input() on the Pi's terminal
 
 
-def test_no_answer_is_kept_for_the_up_key(monkeypatch):
-    """Setup asks for the new datamanager password to be typed back: Up at the next prompt mustn't show it."""
+def test_no_answer_goes_into_readline_history_or_a_file(tmp_path):
+    """Setup asks for the new datamanager password to be typed back: it must never reach readline's history (where
+    Up would show it again) or a history file. Typed into a real terminal, so readline itself reads it."""
+    import pty
+    import subprocess
+    import time
+
     from hyperwheel import datasetscmd
-    readline = pytest.importorskip("readline")
-    readline.add_history("not-a-real-password")
-    monkeypatch.setattr("builtins.input", lambda prompt="": "not-a-real-password")
-    assert datasetscmd.Console().ask("Type it back: ") == "not-a-real-password"
-    assert readline.get_current_history_length() == 0
+    pytest.importorskip("readline")
+    child = ("import os, readline\n"
+             "from hyperwheel.datasetscmd import Console\n"
+             "c = Console()\n"
+             "answers = [c.ask('Type it back: '), c.ask('Restart now? ')]\n"
+             "print('RESULT', answers, readline.get_current_history_length(), sorted(os.listdir(os.environ['HOME'])))\n")
+    src = str(Path(datasetscmd.__file__).parents[1])
+    fd, terminal = pty.openpty()
+    proc = subprocess.Popen([sys.executable, "-c", child], stdin=terminal, stdout=terminal, stderr=terminal,
+                            env={"HOME": str(tmp_path), "PYTHONPATH": src, "TERM": "xterm"})
+    os.close(terminal)
+    os.write(fd, b"not-a-real-password\nno\n")
+    out, end = b"", time.monotonic() + 20
+    while (b"RESULT" not in out or not out.endswith(b"\n")) and time.monotonic() < end:
+        try:
+            out += os.read(fd, 4096)
+        except OSError:
+            break
+    proc.wait(timeout=20)
+    os.close(fd)
+    line = next(x for x in out.decode().splitlines() if x.startswith("RESULT"))
+    assert line == "RESULT ['not-a-real-password', 'no'] 0 []"

@@ -39,6 +39,7 @@ HEARTBEAT = "service_heartbeat"
 _HIDDEN = ("unrouted", "purged", "archived")
 # A session says "Transferring" until every one of its files is on GRIP. Only a problem has its own words.
 HELD_TEXT = "Held for a check. Ask your Hyperwheel admin."
+REFUSED_TEXT = "Not everything is on GRIP. GRIP refused some files."  # the headline's and the flag's words
 KEY_TEXT = {
     "working": "Working",
     "rejected": "Rejected by GRIP (wrong, disabled or expired)",
@@ -286,7 +287,8 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             "session": _label(s.study_date, s.study_time),
             "project": project or "",
             "patient_id": s.patient_id if s.patient_id is not None else "",
-            "state": HELD_TEXT if s.state == "held" else "Transferring" if strip else "On GRIP",
+            "state": (HELD_TEXT if s.state == "held" else REFUSED_TEXT if any(f.state == "refused" for f in files)
+                      else "Transferring" if strip else "On GRIP"),
             "strip": strip,
             "batch": batch,
             "flags": [{"level": f.level, "text": f.detail} for f in flags],
@@ -702,10 +704,10 @@ function countOver(t, n, from) {
   step(start);  // at once: the real counts never show first
 }
 // The dots move by script, not by a CSS animation, which Safari on an iPad didn't run. They stand still under
-// reduced motion, and the loop stops while no line is moving.
+// reduced motion, and the loop stops while no line is moving or the view is hidden.
 let flowing = false;
 function flow(now) {
-  const moving = document.querySelector(".flow.on");
+  const moving = transferShown && document.querySelector(".flow.on");
   if (!moving || matchMedia("(prefers-reduced-motion: reduce)").matches) { flowing = false; return; }
   const offset = String(-(now / 800 * 12 % 12));
   for (const id of ["flow-in", "flow-out"]) document.getElementById(id).style.strokeDashoffset = offset;

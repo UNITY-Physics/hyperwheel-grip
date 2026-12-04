@@ -86,7 +86,8 @@ def test_states_an_operator_sees(env, scanner):
 
 
 def test_a_session_says_transferring_until_every_file_is_on_grip(env):
-    """Its DICOM all on GRIP while RRDF is still on the scanner: still Transferring. A hold keeps its own words."""
+    """Its DICOM all on GRIP while RRDF is still on the scanner: still Transferring. A refused file or a hold has
+    its own words."""
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     study = env.store.add_study("1.2.20", state="uploaded", project=PROJECT, study_date="20261027",
                                 study_time="132802", stable_at=env.clock(), raw_checked_at=env.clock())
@@ -98,6 +99,8 @@ def test_a_session_says_transferring_until_every_file_is_on_grip(env):
     for state in ("pulled", "sending", "confirmed"):
         env.store.move_file(f.id, state)
     assert snap(env)["studies"][0]["state"] == "On GRIP"
+    env.store.add_file(kind="dicom", name="b.dcm", state="refused", study_id=study.id, sop_uid="1.2.20.2")
+    assert snap(env)["studies"][0]["state"] == dashboard.REFUSED_TEXT  # stuck until a person acts: not moving
     env.store.add_study("1.2.21", state="held", project=PROJECT, study_date="20261028", study_time="090000")
     assert snap(env)["studies"][0]["state"] == dashboard.HELD_TEXT
 
@@ -588,6 +591,7 @@ def test_one_transfer_view_updated_in_place_and_still_under_reduced_motion():
     assert "createElement" not in body and "replaceChildren" not in body  # numbers change, the lines don't restart
     # The dots move by script (Safari on an iPad didn't run the CSS animation), and stand still under reduced motion.
     assert "animation" not in page and "requestAnimationFrame(flow)" in script
+    assert 'const moving = transferShown && document.querySelector(".flow.on");' in script  # stops while hidden
     assert 'if (!moving || matchMedia("(prefers-reduced-motion: reduce)").matches) { flowing = false; return; }' in script
     assert "http" not in page.split("<body>")[1]  # nothing loaded from the internet
 

@@ -58,8 +58,11 @@ from .state import DONE_FILE_STATES, Store
 
 try:
     import readline  # line editing for input(): Backspace and the arrow keys work as people expect
+    # No answer ever goes into readline's history, not even a password typed back to check it, so Up never shows
+    # one. Nothing writes a history file either: only Python's interactive prompt does that.
+    readline.set_auto_history(False)
 except ImportError:  # pragma: no cover
-    readline = None
+    pass
 
 SERVICE = "hyperwheel.service"
 DASHBOARD = "hyperwheel-dashboard.service"
@@ -96,11 +99,7 @@ def erased(text: str) -> str:
 
 
 def _ask(prompt: str) -> str:
-    try:
-        return erased(input(prompt))
-    finally:
-        if readline:  # no answer is kept for the Up key, not even a password typed back to check it
-            readline.clear_history()
+    return erased(input(prompt))
 
 
 def _ask_hidden(prompt: str) -> str:
