@@ -230,7 +230,8 @@ class Organiser:
         _write_durably(path, data)
         fields = dict(path=str(path), size=len(data), sha256=hashlib.sha256(data).hexdigest())
         descriptive = dict(series_description=info.series_description, acquisition_time=_iso(info.acquisition),
-                           image_type=info.image_type, orthanc_instance_id=instance_id)
+                           image_type=info.image_type, series_number=info.series_number,
+                           orthanc_instance_id=instance_id)
         if existing is None:
             self.store.add_file(kind="dicom", name=path.name, state="staged", study_id=study.id,
                                 sop_uid=info.sop_uid, series_uid=info.series_uid, **fields, **descriptive)

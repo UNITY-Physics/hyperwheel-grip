@@ -197,6 +197,10 @@ _SCHEMA = [
         quiet INTEGER NOT NULL DEFAULT 0
     )
     """,
+    # version 4: the series number, for the Upload Monitor's list of sequences
+    """
+    ALTER TABLE files ADD COLUMN series_number TEXT
+    """,
 ]
 
 
@@ -264,6 +268,7 @@ class File:
     series_description: str | None = None
     acquisition_time: str | None = None
     image_type: str | None = None
+    series_number: str | None = None
 
 
 @dataclass(frozen=True)
@@ -303,7 +308,7 @@ _STUDY_UPDATABLE = {
 }
 _FILE_DESCRIPTIVE = {
     "sop_uid", "series_uid", "orthanc_instance_id", "scanner_folder", "series_description", "acquisition_time",
-    "image_type",
+    "image_type", "series_number",
 }
 
 
