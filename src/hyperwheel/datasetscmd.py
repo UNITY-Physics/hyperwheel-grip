@@ -56,6 +56,14 @@ from .keys import Credentials, KeyMissing, KeyProblem, KeyStore
 from . import rawpull
 from .state import DONE_FILE_STATES, Store
 
+try:
+    import readline  # line editing for input(): Backspace and the arrow keys work as people expect
+    # No answer ever goes into readline's history, not even a password typed back to check it, so Up never shows
+    # one. Nothing writes a history file either: only Python's interactive prompt does that.
+    readline.set_auto_history(False)
+except ImportError:  # pragma: no cover
+    pass
+
 SERVICE = "hyperwheel.service"
 DASHBOARD = "hyperwheel-dashboard.service"
 ROUTING = Path("/etc/hyperwheel/routing.toml")
@@ -76,10 +84,33 @@ STATUS_TEXT = {
 _SECRET = re.compile(r"[\x21-\x7e]{1,4096}")
 
 
+def erased(text: str) -> str:
+    """What was typed, with each Backspace taking back the character before it. Some connections send ^H (or DEL)
+    where the Pi's terminal expects the other, so the terminal passes it on as a character: "Sandbox d", Backspace,
+    "*dev-only*" would otherwise be saved as "Sandbox d*dev-only*" once control characters are stripped."""
+    kept: list[str] = []
+    for ch in text:
+        if ch in "\b\x7f":
+            if kept:
+                kept.pop()
+        else:
+            kept.append(ch)
+    return "".join(kept)
+
+
+def _ask(prompt: str) -> str:
+    return erased(input(prompt))
+
+
+def _ask_hidden(prompt: str) -> str:
+    return erased(getpass.getpass(prompt))
+
+
 @dataclass
 class Console:
-    ask: Callable[[str], str] = input
-    ask_hidden: Callable[[str], str] = getpass.getpass
+    """Every prompt of datasets, scanner password and setup goes through here."""
+    ask: Callable[[str], str] = _ask
+    ask_hidden: Callable[[str], str] = _ask_hidden
     say: Callable[[str], None] = print
 
 
