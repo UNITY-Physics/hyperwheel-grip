@@ -93,8 +93,9 @@ def test_second_part_fetches_and_uploads_only_the_new_raw_files(env, scanner):
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     cards = snapshot(env.store, env.site, env.routing, now=env.clock(), free_bytes=lambda p: 50 * 1024 ** 3)["studies"]
     assert len(cards) == 1
-    assert (cards[0]["dicom"]["total"], cards[0]["dicom"]["on_grip"]) == (7, 7)
-    assert cards[0]["raw"]["total"] == 10 and cards[0]["raw"]["on_grip"] == 10
+    assert cards[0]["strip"] is None
+    assert sum(x["on_grip"] for x in cards[0]["series"]) == sum(x["total"] for x in cards[0]["series"]) == 7
+    assert len(cards[0]["rrdf_files"]) == 10 and all(x["on_grip"] for x in cards[0]["rrdf_files"])
 
 
 def test_fetched_list_survives_upload_delete_and_the_patient_data_rule(env, scanner):

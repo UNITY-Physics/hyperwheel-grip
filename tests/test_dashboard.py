@@ -57,7 +57,13 @@ def test_states_an_operator_sees(env, scanner):
     assert s["headline"] == "Fetching RRDF from the scanner" and not s["on_pi_complete"]
     card = s["studies"][0]
     assert card["session"] == "2026-10-27 13:28" and card["project"] == PROJECT
-    assert card["patient_id"] == PATIENT_ID and card["dicom"]["text"] == "DICOM 0/11 on GRIP"
+    assert card["patient_id"] == PATIENT_ID
+    assert {k: v for k, v in card["strip"].items() if k != "bytes"} == {
+        "dicom": {"in": False, "in_held": False, "pi": 11, "out": True, "held": False, "grip": 0},
+        "rrdf": {"scanner": None, "in": True, "in_held": False, "pi": 0, "out": False, "held": False, "grip": 0}}
+    assert s["transfer"] == {"scanner": {"dicom": None, "rrdf": None}, "pi": {"dicom": 11, "rrdf": 0},
+                             "grip": {"dicom": 0, "rrdf": 0}, "in": True, "out": True, "in_held": False,
+                             "out_held": False, "done": False, "bar": None}  # no bar before the first listing
 
     svc.local_round(env.store, organiser, puller)
     svc.local_round(env.store, organiser, puller)
@@ -67,20 +73,26 @@ def test_states_an_operator_sees(env, scanner):
     svc.upload_round(env.uploader())
     s = snap(env)
     assert s["headline"] == "Everything is on GRIP"
-    assert s["studies"][0]["dicom"]["text"] == "DICOM 11/11 on GRIP"
-    assert s["studies"][0]["raw"]["on_grip"] == 9 and s["studies"][0]["state"] == "On GRIP"
+    card = s["studies"][0]
+    assert card["strip"] is None and card["state"] == "On GRIP"
+    # Finished: the newest session's files, all on GRIP, until the next session starts.
+    assert s["transfer"]["done"] and s["transfer"]["grip"] == {"dicom": 11, "rrdf": 9} and s["transfer"]["bar"] == 1
+    assert s["transfer"]["pi"] == {"dicom": 0, "rrdf": 0} and not (s["transfer"]["in"] or s["transfer"]["out"])
+    assert sum(x["on_grip"] for x in card["series"]) == 11 and len(card["rrdf_files"]) == 9
     assert s["keys"] == [{"project": PROJECT, "status": "Working", "ok": True}]
     assert env.store.study_by_uid(uid).state == "uploaded"
 
 
 def test_counts_say_receiving_until_they_mean_something(env):
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
     study = env.store.add_study("1.2.3", state="receiving", project=None, operators_name="site_a/sandbox")
     card = snap(env)["studies"][0]
-    assert card["dicom"]["text"] == "DICOM receiving" and card["raw"]["text"] == "RRDF still to come"
+    assert card["strip"]["dicom"]["pi"] is None and card["strip"]["dicom"]["in"]  # not counted until complete
+    assert card["strip"]["rrdf"]["scanner"] is None
     assert card["project"] == PROJECT  # from the routing, before the study is routed
     # More images arriving for a study already counted: the count still means something.
     env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.3.4")
-    assert snap(env)["studies"][0]["dicom"]["text"] == "DICOM 0/1 on GRIP"
+    assert snap(env)["studies"][0]["strip"]["dicom"]["pi"] == 1
 
 
 def test_files_waiting_for_a_key_say_so_not_uploading(env):
@@ -123,8 +135,10 @@ def test_files_waiting_for_a_key_say_so_not_uploading(env):
 
 
 def test_a_study_with_no_raw_data_says_so(env):
-    env.store.add_study("1.2.4", state="ready", project=PROJECT, raw_checked_at=env.clock())
-    assert snap(env)["studies"][0]["raw"]["text"] == "No RRDF"
+    study = env.store.add_study("1.2.4", state="ready", project=PROJECT, raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.4.1")
+    s = snap(env)
+    assert s["studies"][0]["strip"]["rrdf"] is None and s["transfer"]["pi"] == {"dicom": 1, "rrdf": 0}
 
 
 def test_connect_state_is_shown(env):
@@ -279,7 +293,7 @@ def test_a_study_with_no_raw_data_on_the_scanner_is_complete_at_the_first_look(e
     s = snap(env)
     assert env.store.study_by_uid(uid).state == "uploaded"
     assert s["headline"] == "Everything is on GRIP" and s["safe_to_switch_off"]
-    assert s["studies"][0]["raw"]["text"] == "No RRDF"
+    assert s["studies"][0]["strip"] is None and s["studies"][0]["rrdf_files"] == []
 
 
 def test_a_scanner_that_cant_be_read_doesnt_count_as_no_raw_data(env, scanner):
@@ -296,7 +310,7 @@ def test_a_scanner_that_cant_be_read_doesnt_count_as_no_raw_data(env, scanner):
     svc.local_round(env.store, organiser, puller)
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     s = snap(env)
-    assert s["studies"][0]["raw"]["text"] == "RRDF still to come" and not s["on_pi_complete"]
+    assert s["studies"][0]["strip"]["rrdf"]["scanner"] is None and not s["on_pi_complete"]
 
 
 def test_the_upload_monitor_also_listens_on_the_pi_itself():
@@ -446,3 +460,87 @@ def test_an_odd_series_number_never_breaks_the_page(env):
         env.store.add_file(kind="dicom", name=f"{i}.dcm", state="staged", study_id=study.id, sop_uid=f"1.2.11.{i}",
                            series_uid=f"1.2.11.9.{i}", series_number=number)
     assert [x["number"] for x in snap(env)["studies"][0]["series"]] == ["4", "\u00b2", ""]
+
+
+def test_the_transfer_view_moves_only_where_files_move_and_turns_amber_where_they_are_held(env):
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.9", state="uploading", project=PROJECT, study_date="20261027",
+                                study_time="132802", stable_at=env.clock(), raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="staged", study_id=study.id, sop_uid="1.2.9.1")
+    env.store.add_file(kind="dicom", name="b.dcm", state="deleted", study_id=study.id, sop_uid="1.2.9.2")
+    env.store.add_file(kind="rrdf", name="x_rrdf_20261027_133000.h5", state="seen", study_id=None,
+                       scanner_folder=FOLDER, size=5)
+
+    def lines(**kw):
+        t = snap(env, **kw)["transfer"]
+        return t["in"], t["in_held"], t["out"], t["out_held"]
+
+    t = snap(env)["transfer"]
+    assert (t["scanner"], t["pi"], t["grip"]) == ({"dicom": None, "rrdf": 1}, {"dicom": 1, "rrdf": 0},
+                                                  {"dicom": 1, "rrdf": 0})
+    assert lines() == (True, False, True, False)
+    assert lines(clock_synced=False) == (True, False, False, False)  # uploads wait, nothing is held
+
+    env.store.raise_flag("RAW_LOGIN_REFUSED", "The scanner refused the RRDF login.", level="alert")
+    assert lines() == (False, True, True, False)  # RRDF held on the scanner: amber, no dots
+    env.store.clear_flags("RAW_LOGIN_REFUSED")
+    env.store.raise_flag("RAW_PULL_FAILING", "RRDF can't be fetched from the scanner.", level="alert")
+    assert lines() == (False, True, True, False)  # fetching keeps failing while the scanner answers: the same
+    env.store.clear_flags("RAW_PULL_FAILING")
+
+    env.store.set_key_status(PROJECT, "rejected")
+    assert lines() == (True, False, False, True)  # held on the Pi until a working key is set
+    env.store.set_key_status(PROJECT, "working")
+
+    env.store.add_file(kind="dicom", name="c.dcm", state="refused", study_id=study.id, sop_uid="1.2.9.3")
+    assert lines() == (True, False, True, False)  # one refused, the other still uploading: it moves
+    env.store.move_file(env.store.files(study.id, kind="dicom", states=("staged",))[0].id, "sending")
+    env.store.move_file(env.store.files(study.id, kind="dicom", states=("sending",))[0].id, "confirmed")
+    assert lines()[2:] == (False, True)  # only the refused file is left: amber
+
+    env.advance(600)  # the service stopped: nothing moves
+    assert lines() == (False, True, False, True)
+
+
+def test_the_bar_counts_bytes_and_waits_for_the_first_listing(env):
+    """RRDF files are far bigger than DICOM: by file count the bar would race ahead and then crawl."""
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.10", state="uploading", project=PROJECT, study_date="20261027",
+                                study_time="132802", stable_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="deleted", study_id=study.id, sop_uid="1.2.10.1", size=100)
+    env.store.add_file(kind="dicom", name="b.dcm", state="staged", study_id=study.id, sop_uid="1.2.10.2", size=100)
+    assert snap(env)["transfer"]["bar"] is None  # its folder isn't listed yet: no bar
+    env.store.add_file(kind="rrdf", name="x_rrdf_20261027_133000.h5", state="seen", study_id=None,
+                       scanner_folder=FOLDER, size=800)
+    t = snap(env)["transfer"]
+    assert t["bar"] == pytest.approx(0.1)  # 1 of 3 files, but 100 of 1000 bytes
+    assert 'document.getElementById("t-progress").hidden = t.bar === null;' in dashboard.SCRIPT
+
+
+def test_the_finished_view_stays_a_minute_then_fades_and_a_new_session_brings_it_back(env):
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    study = env.store.add_study("1.2.12", state="uploaded", project=PROJECT, stable_at=env.clock(),
+                                raw_checked_at=env.clock())
+    env.store.add_file(kind="dicom", name="a.dcm", state="deleted", study_id=study.id, sop_uid="1.2.12.1", size=9)
+    env.advance(59)
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    assert snap(env)["transfer"]["done"]
+    env.advance(2)
+    env.store.set_cursor(HEARTBEAT, int(env.clock()))
+    s = snap(env)
+    assert s["transfer"] is None and s["headline"] == "Everything is on GRIP"  # the headline stays
+    env.store.add_study("1.2.13", state="receiving", project=None, operators_name="site_a/sandbox")
+    assert snap(env)["transfer"]["in"]  # a new session: back again
+    script, page = dashboard.SCRIPT, dashboard.PAGE
+    assert ".twrap { overflow:hidden; transition:height .5s ease, opacity .5s ease; }" in page
+    assert "@media (prefers-reduced-motion: reduce) { .twrap { transition:none; } }" in page
+    assert 'window.matchMedia("(prefers-reduced-motion: reduce)").matches' in script
+
+
+def test_one_transfer_view_updated_in_place_and_still_under_reduced_motion():
+    page, script = dashboard.PAGE, dashboard.SCRIPT
+    assert page.count('id="transfer"') == 1 and "strip(" not in script  # one view for the Pi, none per session
+    body = script[script.index("function transfer(t)"):script.index("// Sessions whose")]
+    assert "createElement" not in body and "replaceChildren" not in body  # numbers change, the lines don't restart
+    assert "@media (prefers-reduced-motion: reduce) { .transfer .flow.on { animation:none; } }" in page
+    assert "http" not in page.split("<body>")[1]  # nothing loaded from the internet
