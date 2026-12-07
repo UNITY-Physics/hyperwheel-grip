@@ -7,6 +7,8 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import time
+import re
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -382,6 +384,7 @@ def test_a_form_from_the_page_goes_to_the_inbox_and_hyperwheel_files_it(page, en
         p.submit(PROJECT, {"session": ours.id, "reviewer": "Dr A", "answers": {"reviewer_type": "qc", "quality": "0"}})
     result = p.submit(PROJECT, {"session": ours.id, "reviewer": " Dr  A ", "answers": answers})
     assert [r["reviewer"] for r in result["reviews"]] == ["Dr A"]  # shown at once, while it waits to be filed
+    assert result["sent_at"] == time.strftime("%H:%M", time.localtime(p.clock()))  # the Pi's time, as in the list
     assert env.store.files(ours.id, kind="rrdf") == []  # the page itself queues nothing
     assert file_inbox(env, p) == 1 and not list(p.inbox.glob("*.json"))
     f = env.store.files(ours.id, kind="rrdf")[0]
@@ -555,6 +558,20 @@ def test_the_password_alone_opens_its_dataset_and_nothing_else_on_the_pi(served)
     assert r.status == 404
     r, body = call(port, "GET", f"/qc/api/frame?i={oid(1)}&f=0", headers=cookie)
     assert r.status == 200 and r.getheader("Content-Type") == "image/png" and r.getheader("Cache-Control") == "no-store"
+
+
+def test_the_page_knows_each_sign_in_apart_without_seeing_its_cookie(served):
+    port, _, _ = served
+    pages = []
+    for _ in range(2):
+        (served[2][0].gate.failures.path).unlink(missing_ok=True)
+        r, _ = sign_in(port, PW)
+        cookie = r.getheader("Set-Cookie").split(";")[0]
+        _, body = call(port, "GET", "/qc/", headers={"Cookie": cookie})
+        marker = re.search(rb'data-signin="([0-9a-f]{16})"', body).group(1).decode()
+        assert cookie.split("=", 1)[1] not in body.decode()
+        pages.append(marker)
+    assert pages[0] != pages[1]  # a new sign-in starts with no remembered name
 
 
 def test_each_sign_in_opens_only_its_own_page(served):
