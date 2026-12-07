@@ -816,13 +816,13 @@ class Datasets:
                     from None
             projects = self._raw()
             projects.pop(project.name, None)
+            self._forget_qc(project)  # before the dataset goes: stopped here, remove can still be run again to finish
             try:
                 self._write(projects)
             except Stop:
                 raise Stop(f"{label}'s sessions were cleared, but the dataset couldn't be taken off this Pi. To "
                            "finish, type: hyperwheel datasets remove") from None
             self.keys.path(project.name).unlink(missing_ok=True)
-            self._forget_qc(project)
         finally:
             self._close(store)
         folder = self.site.staging_dir / project.name
@@ -840,8 +840,8 @@ class Datasets:
             if qc.forget_dataset(project.name, self.qc_settings, self.qc_passwords):
                 self.restart_qc_page()
         except OSError as e:
-            raise Stop(f"{project.label} was removed, but its QC password couldn't be cleared ({e.strerror}). Ask "
-                       "your Hyperwheel admin.") from None
+            raise Stop(f"{project.label}'s sessions were cleared, but its QC settings couldn't be ({e.strerror or e}). "
+                       "The dataset is still on this Pi. To finish, type: hyperwheel datasets remove") from None
 
     def _raw_unknown(self, project: Project, drop: list, archive: list) -> int:
         """How many of its sessions the Pi hasn't checked the scanner for raw data yet: none checked, or the

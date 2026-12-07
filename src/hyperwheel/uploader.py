@@ -440,8 +440,9 @@ class Uploader:
             self._park(f, str(e))
         except Refused as e:
             if e.invalid_name:
-                self._refuse(f, "RAW_NAME_REFUSED", f"GRIP refused the name of {_label(f)} {f.name} as invalid. RRDF "
-                                                    "files are never renamed, so tell your Hyperwheel admin")
+                kept = "QC forms" if qc.is_qc_file(f) else "RRDF files"
+                self._refuse(f, "RAW_NAME_REFUSED", f"GRIP refused the name of {_label(f)} {f.name} as invalid. "
+                                                    f"{kept} are never renamed, so tell your Hyperwheel admin")
             else:
                 self._refuse(f, "RAW_REFUSED", f"GRIP refused {_label(f)} {f.name}: {e}")
         except (KeyProblem, KeyRejected, AuthFailed):
