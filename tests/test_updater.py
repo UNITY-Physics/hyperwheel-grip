@@ -645,6 +645,19 @@ def test_an_install_and_its_checks_hold_the_install_lock_and_the_wait_for_idle_d
 OPENSSL = ["debs/libssl3t64_3.5.9-1~deb13u1+rpt1_arm64.deb", "debs/openssl_3.5.9-1~deb13u1+rpt1_arm64.deb"]
 
 
+def test_the_pi_is_checked_again_right_before_os_updates(pi):
+    """Idle through the wait, then an image arrives just before apt would start: nothing is installed and the Pi
+    isn't restarted, and the next check installs once the Pi is quiet again."""
+    pi.publish("0.1.3")
+    pi.os_debs["0.1.3"] = list(OPENSSL)
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3"
+    pi.pi.new_images = [False, False, True, False]  # two quiet polls, then one at the last look
+    result = pi.updater().check()
+    assert "got busy just before they were installed (Orthanc is receiving images)" in result
+    assert pi.os_installed == [] and pi.reboots == []
+    assert "OS updates installed" in pi.updater().check() and pi.os_installed == [OPENSSL]
+
+
 def test_os_updates_wait_until_the_release_is_accepted_then_install_when_idle_and_restart_the_pi(pi):
     pi.publish("0.1.3")
     pi.os_debs["0.1.3"] = list(OPENSSL)

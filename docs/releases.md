@@ -630,7 +630,7 @@ each signing command in this document with `-f` naming that file instead of
   nothing new has been recorded for a minute, no RRDF file is downloading
   (its `.part` file hasn't changed for a minute), and Orthanc has received no
   image for a minute (the last also covers a Pi whose service is down). It
-  looks once a minute and waits up to 5 hours; if the Pi is never idle that
+  looks once a minute and waits up to 5 hours. If the Pi is never idle that
   long, the next check tries again, with the download kept.
 - It **looks once more right before the install starts**, holding the
   install lock. If an image or a download has started since, nothing is
