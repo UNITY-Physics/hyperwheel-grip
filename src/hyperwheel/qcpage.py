@@ -79,6 +79,7 @@ class QcPage:
     sessions: Sessions = field(default_factory=Sessions)
     _patient_ids: dict[int, str | None] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _submit_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def __post_init__(self):
         if self.gate is None:
@@ -257,10 +258,11 @@ class QcPage:
             elif body.get("series") is not None:
                 raise Refused(400, "This dataset's form is one per session.")
             project = self.routing.projects.get(dataset)
-            f = qc.submit(store, self.site.staging_dir, study=study, project_name=dataset,
-                          dataset=(project.client_id or dataset) if project else dataset, pi=self.site.site,
-                          form=d.form, form_sha256=sha, answers=answers, reviewer=reviewer,
-                          patient_id=self._patient_id(store, study), series=series, now=self.clock())
+            with self._submit_lock:  # two reviews in the same second get two files, never one overwriting the other
+                f = qc.submit(store, self.site.staging_dir, study=study, project_name=dataset,
+                              dataset=(project.client_id or dataset) if project else dataset, pi=self.site.site,
+                              form=d.form, form_sha256=sha, answers=answers, reviewer=reviewer,
+                              patient_id=self._patient_id(store, study), series=series, now=self.clock())
             return {"file": f.name, "reviews": self._reviews(store, study.id)}
 
     # ---- the requests ----------------------------------------------------------------------------------------

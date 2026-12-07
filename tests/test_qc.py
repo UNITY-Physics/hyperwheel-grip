@@ -480,3 +480,17 @@ def test_forms_from_grip_become_the_exporters_long_csv(tmp_path):
     assert {(r["Session Label"], r["Session Timestamp"], r["Subject Label"], r["Project Label"]) for r in got} == {
         ("2026-12-07_10_15_02", "2026-12-07T10:15:02", "P-1", "kcl-sandbox")}
     assert got[0]["formresponse.id"] == "qc_clinical-qc_20261207_143012.json" and got[0]["session.id"] == "1.2.3"
+
+
+def test_reviews_sent_at_once_in_the_same_second_are_two_files(page, env):
+    p, ours, *_rest = page
+    answers = {"reviewer_type": "qc", "quality": "0", "repeat": "0"}
+    threads = [threading.Thread(target=p.submit, args=(PROJECT, {"session": ours.id, "reviewer": f"Dr {n}",
+                                                                  "answers": answers})) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    files = env.store.files(ours.id, kind="rrdf")
+    assert len({f.name for f in files}) == 4
+    assert {json.loads(Path(f.path).read_text())["reviewer"] for f in files} == {"Dr 0", "Dr 1", "Dr 2", "Dr 3"}
