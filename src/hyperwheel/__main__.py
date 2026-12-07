@@ -64,6 +64,8 @@ def _main(argv: list[str]) -> int:
     datasets.add_argument("action", choices=["list", "add", "change", "remove"])
     scanner = sub.add_parser("scanner", help="set the scanner's RRDF password (as root)")
     scanner.add_argument("action", choices=["password"])
+    qc = sub.add_parser("qc", help="visual QC: turn it on or off for a dataset, set its password (as root)")
+    qc.add_argument("action", choices=["setup"])
     grip = sub.add_parser("grip", help="show or change GRIP's address on this Pi (as root)")
     grip.add_argument("action", choices=["address"])
     sub.add_parser("update", help="updates: check, now, hold, release-hold, status, channel (as root)")
@@ -98,6 +100,9 @@ def _main(argv: list[str]) -> int:
     if args.command == "scanner":
         from . import scannercmd
         return scannercmd.main(site, [args.action])
+    if args.command == "qc":
+        from . import qccmd
+        return qccmd.main(site, [args.action], routing_path=args.routing)
     if args.command == "grip":
         from . import gripcmd
         return gripcmd.main(site, [args.action], site_path=args.site, routing_path=args.routing)

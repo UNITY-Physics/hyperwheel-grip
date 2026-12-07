@@ -78,6 +78,15 @@ class OrthancClient:
         return [i["ID"] for i in r.json()
                 if isinstance(i, dict) and i.get("Type") == "Study" and isinstance(i.get("ID"), str)]
 
+    def get_json(self, path: str, **params: Any) -> Any:
+        """Any GET whose answer is JSON. ``path`` is built by the caller from checked IDs, each URL-encoded."""
+        return self._get(path, **params).json()
+
+    def rendered(self, instance_id: str, frame: int, **window: float) -> bytes:
+        """One frame as a PNG, with Orthanc's windowing (``window-center``, ``window-width``) when given."""
+        params = {k.replace("_", "-"): f"{v:g}" for k, v in window.items()}
+        return self._get(f"/instances/{quote_path(instance_id)}/frames/{int(frame)}/rendered", **params).content
+
     def delete_instance(self, instance_id: str) -> None:
         self._delete(f"/instances/{quote_path(instance_id)}")
 

@@ -240,6 +240,8 @@ class Organiser:
         existing = next(iter(f for f in self.store.files(study.id, kind="dicom") if f.sop_uid == info.sop_uid), None)
         if existing is not None and existing.state != "deleted":
             return  # already staged (Orthanc keeps one copy per SOP Instance UID)
+        if existing is not None and self.store.is_qc_copy(instance_id):
+            return  # on GRIP, and kept in Orthanc for visual QC: not sent again
         data = self.orthanc.instance_file(instance_id)
         folder = self.site.staging_dir / project.name / study.study_uid / "DICOM"
         path = folder / f"{info.sop_uid}.dcm"

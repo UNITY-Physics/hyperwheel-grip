@@ -331,9 +331,11 @@ def test_list_shows_each_dataset_its_logins_and_its_key_but_never_the_secret(pi,
         "    Scanner login: sandbox",
         "    Key: refused by GRIP (wrong, revoked or disabled). Uploads for this dataset are paused "
         "(client ID ending ient)",
+        "    QC: off",
         f"  {NEW_CLIENT}",
         "    Scanner logins: one, two",
         "    Key: working",
+        "    QC: off",
         "Scans from any other login are deleted on this Pi, never uploaded.",
     ]
     assert OLD_SECRET not in typed.text and NEW_SECRET not in typed.text

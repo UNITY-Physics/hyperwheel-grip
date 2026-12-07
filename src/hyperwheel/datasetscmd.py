@@ -482,11 +482,15 @@ class Datasets:
             self.c.say("There are no GRIP datasets on this Pi yet. To add one, type: hyperwheel datasets add")
             return 0
         known = self.describe(routing)
+        from . import qc
+        with_qc = qc.load_settings()
         self.c.say("GRIP datasets on this Pi:")
         for name, project in routing.projects.items():
             self.c.say(f"  {project.label}")
             self.c.say(f"    Scanner login{'s' if len(project.logins) != 1 else ''}: {', '.join(project.logins)}")
             self.c.say(f"    Key: {known[name]}")
+            d = with_qc.get(name)
+            self.c.say(f"    QC: on, form {d.form}, one per {d.level}" if d else "    QC: off")
         self.c.say("Scans from any other login are deleted on this Pi, never uploaded.")
         return 0
 

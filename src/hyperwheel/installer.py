@@ -80,7 +80,8 @@ def sudo_rule(set_up: bool = True) -> str:
 Cmnd_Alias HYPERWHEEL_LOOK = /usr/local/bin/hyperwheel status, /usr/local/bin/hyperwheel doctor, \\
     /usr/local/bin/hyperwheel datasets list, /usr/local/bin/hyperwheel update status
 Cmnd_Alias HYPERWHEEL_KEYS = /usr/local/bin/hyperwheel datasets add, /usr/local/bin/hyperwheel datasets change, \\
-    /usr/local/bin/hyperwheel datasets remove, /usr/local/bin/hyperwheel scanner password
+    /usr/local/bin/hyperwheel datasets remove, /usr/local/bin/hyperwheel scanner password, \\
+    /usr/local/bin/hyperwheel qc setup
 {DATA_MANAGER} ALL = (root) NOPASSWD: HYPERWHEEL_LOOK
 {DATA_MANAGER} ALL = (root) HYPERWHEEL_KEYS
 {setup}"""
@@ -295,6 +296,12 @@ class Installer:
         inbox = connect / "inbox"
         if inbox.is_dir() and not inbox.is_symlink():
             shutil.rmtree(inbox)
+        # Visual QC: the forms (site settings, added by the admin) and the QC passwords' hashes, which the viewer
+        # service loads at start, so the file must be there (empty until 'hyperwheel qc setup').
+        (self.layout.etc / "qc-forms").mkdir(exist_ok=True)
+        qc_passwords = self.layout.etc / "qc-passwords.json"
+        if not qc_passwords.exists():
+            write_durably(qc_passwords, "{}\n", 0o600)
         self.layout.orthanc_conf.mkdir(exist_ok=True)
         self.layout.orthanc_conf.chmod(0o750)
         self.chown(self.layout.orthanc_conf, "root", ORTHANC_USER)
@@ -813,25 +820,29 @@ ExecStop=/usr/sbin/nft delete table inet hyperwheel
 [Install]
 WantedBy=sysinit.target
 """,
-    # A user made by systemd for this service alone, in the shadow group so it can check passwords. It can't
-    # read the staged files, and gets Orthanc's login and the certificate's key only from systemd.
+    # The service account, in the shadow group so it can check passwords. It also serves the QC page, so it reads
+    # the state store and writes QC forms to the staging area. It gets Orthanc's login, the certificate's key and
+    # the QC passwords' hashes only from systemd, and never the GRIP keys.
     "hyperwheel-viewer.service": """[Unit]
-Description=Hyperwheel: Orthanc Explorer 2 over HTTPS, signed in with the Pi's own accounts
+Description=Hyperwheel: Orthanc Explorer 2 and the QC page over HTTPS
 After=network.target orthanc.service hyperwheel-firstboot.service
 
 [Service]
-DynamicUser=yes
+User=@USER@
+Group=@USER@
 SupplementaryGroups=shadow
 ExecStart=/opt/hyperwheel/current/venv/bin/hyperwheel viewer
 LoadCredential=orthanc:/etc/hyperwheel/orthanc.json
 LoadCredential=viewer-key:/etc/hyperwheel/viewer/key.pem
+LoadCredential=qc-passwords:/etc/hyperwheel/qc-passwords.json
 Restart=always
 RestartSec=10
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=/var/lib/hyperwheel
 ProtectHome=yes
 PrivateTmp=yes
-InaccessiblePaths=-/var/lib/hyperwheel -/etc/hyperwheel/keys
+InaccessiblePaths=-/etc/hyperwheel/keys
 
 [Install]
 WantedBy=multi-user.target

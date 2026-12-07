@@ -242,6 +242,34 @@ in plain language; then each project's key status. Studies from logins with no r
 never shown. The page reads the state store read-only and inserts no data
 as HTML.
 
+## Visual QC (dev channel only for now)
+
+For a dataset with QC turned on (`hyperwheel qc setup`), Orthanc keeps each
+DICOM file for 30 days after GRIP has confirmed it (the staged copy goes as
+before). RRDF is never kept. Kept copies go after their 30 days, and first,
+oldest first, whenever free space is under the warning level, so they never
+hold up uploads or new exams. A second send of a session never uploads the
+kept images again.
+
+Reviewers open `https://192.168.99.1:8443/qc/` (served by the viewer service,
+with its certificate and its slow-down on wrong passwords) and sign in with
+the dataset's QC password, stored only as a hash. They see only that
+dataset's sessions still in their 30 days, and every session, series and
+image is checked against the signed-in dataset on the Pi. Only rendered PNGs
+reach the browser. The built-in viewer shows the series in exam order, with
+slice scrolling, window and level (and an automatic setting), zoom, pan and
+two series side by side.
+
+The form is a Flywheel viewer form (`studyForm.components`), one per session
+or one per series, kept as a site setting in `/etc/hyperwheel/qc-forms/`.
+Hidden questions are neither required nor sent. A finished form goes to GRIP
+as `qc_<form>_<YYYYMMDD_HHMMSS>.json` in its session, through the raw-file
+upload, queued like the session's RRDF (retries, key checks, flags). It never
+counts as RRDF and never changes the session's state or the "safe to switch
+off" badge. `tools/qc/qc_to_csv.py` turns these files, downloaded from GRIP,
+into the long CSV that Flywheel's form exporter wrote, for the UNITY form
+parser.
+
 ## Keys
 
 One key (client ID + secret) per dataset, stored root-only and read by the

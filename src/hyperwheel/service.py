@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fcntl
 import logging
+import shutil
 import signal
 import threading
 import time
@@ -20,7 +21,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import reach
+from . import qc, reach
 from .config import Routing, SiteConfig
 from .dashboard import HEARTBEAT, clock_synced
 from .keys import KeyMissing, KeyStore, read_secret_json
@@ -55,7 +56,7 @@ class Service:
                  scanner_probe: Callable[[SiteConfig], int | None] = reach.scanner_state,
                  internet_probe: Callable[[Routing], bool | None] = reach.internet_state,
                  local_every_s: float = 15.0, upload_every_s: float = 30.0, housekeeping_every_s: float = 600.0,
-                 **uploader_options):
+                 qc_settings: dict | None = None, **uploader_options):
         self.site, self.routing, self.clock, self.synced = site, routing, clock, synced
         self.scanner_probe, self.internet_probe = scanner_probe, internet_probe
         self.orthanc_factory = orthanc or self._orthanc
@@ -64,6 +65,7 @@ class Service:
         self.local_every_s, self.upload_every_s = local_every_s, upload_every_s
         self.housekeeping_every_s = housekeeping_every_s
         self.uploader_options = uploader_options
+        self.qc = qc.load_settings() if qc_settings is None else qc_settings
         self.stop = threading.Event()
         self.failed = False
         self._last_housekeeping = 0.0
@@ -89,10 +91,21 @@ class Service:
         store.set_cursor(HEARTBEAT, int(self.clock()))
         reach.record_scanner(store, self.scanner_probe(self.site), self.clock())
         organiser.follow()
+        self.clean_qc_copies(store, organiser)
         puller.pull_once()
         if self.clock() - self._last_housekeeping >= self.housekeeping_every_s:
             organiser.housekeeping()
             self._last_housekeeping = self.clock()
+
+    def clean_qc_copies(self, store: Store, organiser: Organiser) -> None:
+        """QC copies past their days, or all the oldest while the disk is nearly full. Never stops the round."""
+        try:
+            orthanc = organiser.orthanc
+            disk = self.site.staging_dir if self.site.staging_dir.exists() else Path("/")
+            qc.clean_copies(store, orthanc, now=self.clock(), warn_free_gb=self.site.disk.warn_free_gb,
+                            free_gb=lambda: shutil.disk_usage(disk).free / 1024 ** 3)
+        except Exception:
+            log.exception("QC copies: clean-up failed this round. Tried again next round")
 
     def upload_round(self, uploader: Uploader) -> None:
         reach.record_internet(uploader.store, self.internet_probe(self.routing), self.clock())
@@ -121,7 +134,7 @@ class Service:
     def _upload_loop(self) -> None:
         store = Store(self.site.state_db, clock=self.clock)
         uploader = Uploader(store, self.site, self.routing, self.keys, self.orthanc_factory(), clock=self.clock,
-                            **self.uploader_options)
+                            qc_projects=frozenset(self.qc), **self.uploader_options)
         self._loop("upload", self.upload_every_s, lambda: self.upload_round(uploader))
         store.close()
 

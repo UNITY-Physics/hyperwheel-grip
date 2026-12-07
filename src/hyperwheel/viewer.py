@@ -147,6 +147,7 @@ class Gate:
     """Who may sign in, and how fast wrong passwords may be tried."""
     hashes: SystemHashes = field(default_factory=SystemHashes)
     clock: Callable[[], float] = time.monotonic
+    known: Callable[[str], bool] = lambda account: account in ACCOUNTS
     one_at_a_time: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(1))
     failures: dict[str, tuple[int, float]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -169,7 +170,7 @@ class Gate:
             left = self.wait_left(address)
             if left > 0:
                 return "wait", left
-            hashed = self.hashes.hash_of(account) if account in ACCOUNTS else None
+            hashed = self.hashes.hash_of(account) if self.known(account) else None
             password = password[:MAX_PASSWORD]
             ok = self.hashes.matches(password, hashed or _nobody()) and hashed is not None
             with self.lock:
@@ -184,7 +185,7 @@ class Gate:
                         del self.failures[old]
         finally:
             self.one_at_a_time.release()
-        who = account if account in ACCOUNTS else "an account that isn't one of this Pi's"
+        who = account if self.known(account) else "an account that isn't one of this Pi's"
         log.warning("Viewer: a wrong password for %s from %s (%d in a row).", who, address, count)
         return "wrong", wait
 
@@ -259,6 +260,7 @@ class Viewer:
     sessions: Sessions = field(default_factory=Sessions)
     orthanc: tuple[str, int] = ORTHANC
     orthanc_login: Callable[[], dict] = lambda: read_secret_json("orthanc", Path("/etc/hyperwheel/orthanc.json"))
+    qc: object | None = None  # the QC page (qcpage.QcPage), on a Pi where it could be loaded
 
     def authorization(self) -> str:
         login = self.orthanc_login()
@@ -324,6 +326,11 @@ class Viewer:
                 if not self.path.startswith("/"):
                     self._drain()
                     return self._send(400, b"Bad request")
+                if path == "/qc" or path.startswith("/qc/"):
+                    if viewer.qc is None:
+                        self._drain()
+                        return self._send(404, b"QC isn't set up on this Pi.")
+                    return viewer.qc.handle(self)
                 if path == LOGIN:
                     return self._sign_in()
                 if path == LOGOUT:
@@ -526,6 +533,7 @@ def main(args: list[str]) -> int:
     except (OSError, ssl.SSLError, KeyProblem, KeyError, ValueError) as e:
         log.error("Viewer: can't start (%s).", e)
         return 1
+    viewer.qc = _qc_page(viewer, credentials)
     servers = [make_server(viewer, address, port, context if tls else None) for address, port, tls in listeners()]
     for server in servers[1:]:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -533,6 +541,31 @@ def main(args: list[str]) -> int:
              ADDRESSES[-1], PORT, LOCAL_PORT)
     servers[0].serve_forever()
     return 0
+
+
+def _qc_page(viewer: Viewer, credentials: str | None):
+    """The QC page, or None if there's no QC on this Pi or its settings can't be read. Never stops Orthanc Explorer 2."""
+    from . import qc, qcpage
+    from .config import load_routing, load_site
+    from .orthanc import OrthancClient
+    if not qc.load_settings():
+        log.info("Viewer: no dataset has QC on this Pi, so there's no QC page.")
+        return None
+    try:
+        site = load_site(Path("/etc/hyperwheel/site.toml"))
+        routing = load_routing(Path("/etc/hyperwheel/routing.toml"), grip=site.grip, test_mode=site.test_mode)
+        login = viewer.orthanc_login()
+        def client() -> OrthancClient:  # one per request: the service answers several at once
+            return OrthancClient(site.orthanc.url, auth=(login["username"], login["password"]),
+                                 timeout_s=site.orthanc.timeout_s)
+        page = qcpage.load(site, routing, client,
+                           Path(credentials) / "qc-passwords" if credentials else qc.PASSWORDS)
+    except Exception as e:  # noqa: BLE001 - Orthanc Explorer 2 carries on without it
+        log.error("Viewer: the QC page can't start (%s). Orthanc Explorer 2 works as before.", e)
+        return None
+    log.info("Viewer: the QC page is at https://%s:%d/qc/ for %s.", ADDRESSES[-1], PORT,
+             ", ".join(sorted(page.datasets)))
+    return page
 
 
 SIGN_IN_PAGE = """<!doctype html>

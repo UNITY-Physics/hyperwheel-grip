@@ -70,6 +70,7 @@ from .grip import (AuthFailed, GripApi, Http, KeyRejected, Refused, Stored, Toke
 from .keys import KeyMissing, KeyProblem, KeyStore
 from .orthanc import Orthanc, OrthancError
 from .state import DONE_FILE_STATES, PENDING_FILE_STATES, File, Store, Study
+from . import qc
 
 log = logging.getLogger("hyperwheel.upload")
 
@@ -110,8 +111,11 @@ class Uploader:
                  session_factory: Callable[[], requests.Session] = requests.Session,
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time,
                  monotonic: Callable[[], float] = time.monotonic, rng: Callable[[], float] = random.random,
-                 extra_headers: Callable[[str, str, int], dict[str, str]] | None = None):
+                 extra_headers: Callable[[str, str, int], dict[str, str]] | None = None,
+                 qc_projects: frozenset[str] = frozenset()):
         self.store = store
+        # Datasets with visual QC: Orthanc keeps their DICOM for qc.KEEP_DAYS once GRIP has it.
+        self.qc_projects = qc_projects
         self.site = site
         self.settings = site.upload
         self.routing = routing
@@ -192,7 +196,10 @@ class Uploader:
 
         if kind == "rrdf" and not self._raw_may_go(study):
             return
-        if study.state != "uploading":
+        # A QC form sent from the QC page goes up with its session but leaves the session as it is: it's tiny and
+        # waits safely on the Pi, so the Upload Monitor never says to keep the scanner on for it.
+        if study.state != "uploading" and not all(
+                qc.is_qc_file(f) for f in self.store.files(study.id, kind=kind, states=PENDING_FILE_STATES)):
             study = self.store.move_study(study.id, "uploading")
 
         api = self._api(project)
@@ -665,7 +672,12 @@ class Uploader:
             if f.path:
                 Path(f.path).unlink(missing_ok=True)
             if f.kind == "dicom" and f.orthanc_instance_id:
-                self.orthanc.delete_instance(f.orthanc_instance_id)
+                study = self.store.study(f.study_id) if f.study_id is not None else None
+                if study is not None and study.project in self.qc_projects:
+                    self.store.keep_for_qc(f.orthanc_instance_id, study.id, f.series_uid,
+                                           self.clock() + qc.KEEP_DAYS * 86400)
+                else:
+                    self.orthanc.delete_instance(f.orthanc_instance_id)
         except (OSError, OrthancError) as e:
             self.store.raise_flag("LOCAL_DELETE_FAILED", f"On GRIP, but deleting the copy on the Pi failed ({e}).",
                                   study_id=f.study_id, file_id=f.id, level="alert")
@@ -682,7 +694,7 @@ def _reported(stored: Stored) -> bool:
 
 
 def _label(f: File) -> str:
-    return "DICOM" if f.kind == "dicom" else "RRDF file"
+    return "DICOM" if f.kind == "dicom" else "QC form" if qc.is_qc_file(f) else "RRDF file"
 
 
 def _ident(f: File) -> str:
