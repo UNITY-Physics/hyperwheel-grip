@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import shutil
 import subprocess
 import sys
@@ -367,6 +368,38 @@ def test_orthanc_receiving_counts_as_busy_even_if_the_service_is_down(pi):
     assert pi.pi.started["0.1.3"] - start == 2 * up.POLL_S + up.QUIET_S  # quiet from the last poll that saw one
 
 
+def test_the_timer_waits_one_quiet_minute_like_update_now(pi):
+    pi.publish("0.1.3")
+    start = pi.clock()
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3"
+    assert up.QUIET_S == 60 and pi.pi.started["0.1.3"] - start == up.POLL_S
+
+
+def test_the_pi_is_checked_again_right_before_the_install(pi):
+    """Idle through the wait, then an image arrives just before install.sh would start: nothing is installed, and
+    the next check installs once the Pi is quiet again."""
+    pi.publish("0.1.3")
+    pi.pi.new_images = [False, False, True, False]  # two quiet polls, then one at the last look
+    result = pi.updater().check()
+    assert "got busy just before the install (Orthanc is receiving images)" in result
+    assert pi.installs == [] and pi.current() == "0.1.2"
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3"
+
+
+def test_an_rrdf_download_keeps_the_pi_busy(env):
+    """rawpull writes each RRDF file to a .part file while it downloads. One still being written means a fetch is
+    running. One a power cut left behind stops changing and doesn't hold updates back."""
+    pi = object.__new__(up.LivePi)
+    pi.site, pi.routing = env.site, env.routing
+    assert pi.busy(up.QUIET_S) is None
+    part = env.site.staging_dir / "SiteA-Sandbox" / "1.2.3" / "RRDF" / ".hyperwheel-7.part"
+    part.parent.mkdir(parents=True)
+    part.write_bytes(b"x")
+    assert pi.busy(up.QUIET_S) == "RRDF is being fetched from the scanner"
+    os.utime(part, (time.time() - 120, time.time() - 120))
+    assert pi.busy(up.QUIET_S) is None
+
+
 def test_a_pi_that_is_never_idle_waits_for_the_next_check_and_keeps_the_download(pi):
     pi.publish("0.1.3")
     pi.pi.busy_until = pi.clock() + 24 * 3600
@@ -385,7 +418,7 @@ def test_flagged_releases_need_update_now_and_database_changes_are_never_automat
     assert "apply it with 'hyperwheel update now'" in pi.updater().check() and pi.installs == []
     start = pi.clock()
     assert pi.updater().check(now=True) == "updated: 0.1.2 -> 0.1.3"
-    assert pi.pi.started["0.1.3"] - start < up.QUIET_S  # update now: one quiet minute, not thirty
+    assert pi.pi.started["0.1.3"] - start == up.POLL_S  # one quiet minute
     pi.publish("0.1.4", flags=("orthanc_db_change",))
     assert "must be installed by hand" in pi.updater().check(now=True) and pi.current() == "0.1.3"
 
@@ -610,6 +643,19 @@ def test_an_install_and_its_checks_hold_the_install_lock_and_the_wait_for_idle_d
 
 
 OPENSSL = ["debs/libssl3t64_3.5.9-1~deb13u1+rpt1_arm64.deb", "debs/openssl_3.5.9-1~deb13u1+rpt1_arm64.deb"]
+
+
+def test_the_pi_is_checked_again_right_before_os_updates(pi):
+    """Idle through the wait, then an image arrives just before apt would start: nothing is installed and the Pi
+    isn't restarted, and the next check installs once the Pi is quiet again."""
+    pi.publish("0.1.3")
+    pi.os_debs["0.1.3"] = list(OPENSSL)
+    assert pi.updater().check() == "updated: 0.1.2 -> 0.1.3"
+    pi.pi.new_images = [False, False, True, False]  # two quiet polls, then one at the last look
+    result = pi.updater().check()
+    assert "got busy just before they were installed (Orthanc is receiving images)" in result
+    assert pi.os_installed == [] and pi.reboots == []
+    assert "OS updates installed" in pi.updater().check() and pi.os_installed == [OPENSSL]
 
 
 def test_os_updates_wait_until_the_release_is_accepted_then_install_when_idle_and_restart_the_pi(pi):

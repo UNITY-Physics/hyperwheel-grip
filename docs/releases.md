@@ -625,16 +625,20 @@ each signing command in this document with `-f` naming that file instead of
   minutes after boot, then 6 hours after each check ends, with up to 30
   minutes of random delay. It downloads and verifies a new release in the
   background; a Pi offline just tries again next time.
-- It **applies** the release only when the Pi is idle: the Upload Monitor
-  would say everything from the scanner is on the Pi, nothing new has been
-  recorded for 30 minutes, and Orthanc has received no image for 30 minutes
-  (the last also covers a Pi whose service is down). It waits up to 5 hours;
-  if the Pi is never idle that long, the next check tries again, with the
-  download kept.
+- It **applies** the release only when the Pi is idle for a quiet minute:
+  the Upload Monitor would say everything from the scanner is on the Pi,
+  nothing new has been recorded for a minute, no RRDF file is downloading
+  (its `.part` file hasn't changed for a minute), and Orthanc has received no
+  image for a minute (the last also covers a Pi whose service is down). It
+  looks once a minute and waits up to 5 hours. If the Pi is never idle that
+  long, the next check tries again, with the download kept.
+- It **looks once more right before the install starts**, holding the
+  install lock. If an image or a download has started since, nothing is
+  installed and the next check tries again.
 - The maintainer can start it at once over Connect: `hyperwheel update now`.
   It runs the same check in `hyperwheel-update.service` (so a dropped
-  connection can't cut an install short), with a one-minute quiet spell
-  instead of 30, and it also applies releases marked `manual_only` or
+  connection can't cut an install short), with the same quiet minute, and it
+  also applies releases marked `manual_only` or
   `kernel_or_firmware`, which the timer only downloads. It ends with the
   check's result in one line, e.g. `updated: 0.1.3 -> 0.1.4` or
   `rolled back to 0.1.4: 0.1.5 failed (Hyperwheel's service didn't start
@@ -651,7 +655,8 @@ each signing command in this document with `-f` naming that file instead of
    unpack it; check its signature and every file, and that its manifest is
    the one the channel file names.
 2. Record which project keys work now (last token request succeeded).
-3. Wait until the Pi is idle. Run the new release's own `install.sh`, the
+3. Wait until the Pi is idle, and look once more just before installing. Run
+   the new release's own `install.sh`, the
    same steps as an install by hand: Orthanc's `.deb` files only if Orthanc's
    version changes, the release into `releases/<new>` with its venv built
    offline, switch `current`, restart. Everything is flushed to disk just
