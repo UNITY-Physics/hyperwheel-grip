@@ -563,65 +563,146 @@ APP_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QC: {dataset}</title>
 <style>
-  :root { --blue:#0066cc; --line:#d1d1d6; --muted:#6e6e73; --ok:#1d7d36; --bad:#d70015; }
+  :root { --bg:#f5f5f7; --card:#fff; --text:#1d1d1f; --sub:#6e6e73; --line:#e5e5ea; --blue:#0071e3;
+          --ok:#248a3d; --bad:#c9341f; --chip:#f2f2f4; }
   * { box-sizing:border-box; }
-  body { margin:0; background:#f2f2f7; color:#111; font: 15px/1.4 -apple-system, "Segoe UI", Roboto, Helvetica,
-         Arial, sans-serif; }
-  header { display:flex; align-items:center; gap:12px; padding:10px 16px; background:#fff;
-           border-bottom:1px solid var(--line); }
-  header h1 { font-size:18px; margin:0; flex:1; }
-  button, .btn { font:inherit; padding:6px 12px; border:1px solid var(--line); border-radius:8px; background:#fff;
-                 color:#111; cursor:pointer; }
-  button.on { background:var(--blue); color:#fff; border-color:var(--blue); }
-  button.primary { background:var(--blue); color:#fff; border:0; padding:10px 18px; font-size:16px; }
-  button:disabled { opacity:.5; }
-  main { padding:12px 16px; }
-  .muted { color:var(--muted); }
-  .list { display:grid; gap:8px; max-width:760px; }
-  .card { background:#fff; border-radius:10px; padding:12px 14px; border:1px solid var(--line); cursor:pointer; }
-  .card:hover { border-color:var(--blue); }
-  .card .top { display:flex; gap:12px; font-weight:600; } .card .top span:last-child { margin-left:auto; }
-  .work { display:grid; grid-template-columns: minmax(0,1fr) 400px; gap:14px; align-items:start; }
-  @media (max-width: 1050px) { .work { grid-template-columns: minmax(0,1fr); } }
-  .panel { background:#fff; border-radius:10px; border:1px solid var(--line); padding:12px; }
-  .chips { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 10px; }
-  .chips button { padding:4px 10px; font-size:14px; }
-  .tools { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:8px; }
-  .views { display:grid; grid-template-columns: 1fr; gap:10px; }
-  .views.two { grid-template-columns: 1fr 1fr; }
-  .view { min-width:0; }
-  .screen { position:relative; background:#000; aspect-ratio: 1 / 1; width:min(100%, 70vh); margin:0 auto;
-            overflow:hidden; border-radius:8px; touch-action:none; user-select:none; -webkit-user-select:none;
-            outline:none; }
-  .view.active .screen { box-shadow: 0 0 0 3px var(--blue); }
-  .screen img { position:absolute; left:0; top:0; width:100%; height:100%; object-fit:contain;
-                transform-origin:center; pointer-events:none; -webkit-user-drag:none; }
-  .overlay { position:absolute; left:8px; right:8px; bottom:6px; color:#fff; font-size:13px;
-             text-shadow:0 0 3px #000; display:flex; justify-content:space-between; pointer-events:none; }
-  .title { position:absolute; left:8px; top:6px; color:#fff; font-size:13px; text-shadow:0 0 3px #000;
-           pointer-events:none; }
-  input[type=range] { width:100%; margin-top:6px; }
-  form .q { margin:14px 0; } form .q > .label { font-weight:600; margin-bottom:6px; }
+  html, body { height:100%; margin:0; }
+  body { background:var(--bg); color:var(--text); overflow:hidden; display:grid; grid-template-rows:auto minmax(0,1fr);
+         font:15px/1.4 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  button { font:inherit; color:inherit; }
+  [hidden] { display:none !important; }
+
+  header { display:flex; align-items:center; flex-wrap:wrap; gap:4px 14px; min-height:52px; padding:8px 20px;
+           background:#fff; border-bottom:1px solid var(--line); }
+  header .link { border:0; background:none; color:var(--blue); padding:6px 0; cursor:pointer; }
+  header .title { font-weight:600; }
+  header .meta { color:var(--sub); }
+  header .end { margin-left:auto; display:flex; align-items:center; gap:14px; }
+  header .days { font-size:13px; color:var(--sub); background:var(--chip); padding:4px 10px; border-radius:999px; }
+  header form { margin:0; }
+
+  #main { min-height:0; overflow:auto; }
+  .muted { color:var(--sub); }
+  .page { padding:16px 20px; max-width:800px; }
+  .list { display:grid; gap:8px; }
+  .card { background:var(--card); border-radius:12px; padding:12px 14px; border:1px solid var(--line); cursor:pointer; }
+  .card:hover, .card:focus { border-color:var(--blue); outline:none; }
+  .card .top { display:flex; flex-wrap:wrap; gap:4px 14px; font-weight:600; }
+  .card .top span:last-child { margin-left:auto; font-weight:400; color:var(--sub); font-size:13px; }
+  .card .sub { color:var(--sub); font-size:13px; margin-top:2px; }
+  .bad { color:var(--bad); font-weight:600; }
+
+  /* A session: series, viewer and form side by side, each scrolling on its own. The page itself never scrolls. */
+  #main.session { overflow:hidden; display:grid; grid-template-columns:132px minmax(0,1fr) 420px; }
+  .rail { overflow:auto; padding:12px 10px; border-right:1px solid var(--line); background:#fbfbfd; min-height:0; }
+  .rail h2 { font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:var(--sub); margin:4px 4px 10px;
+             font-weight:600; }
+  .series { display:flex; flex-direction:column; justify-content:flex-start; width:100%; border:0; background:none; padding:6px; border-radius:10px; text-align:left;
+            cursor:pointer; }
+  .series + .series { margin-top:6px; }
+  .series .thumb { aspect-ratio:1; border-radius:8px; background:#111; overflow:hidden; outline:2px solid transparent;
+                   outline-offset:-2px; }
+  .series .thumb img { width:100%; height:100%; object-fit:contain; display:block; }
+  .series .name { font-size:12px; margin-top:5px; line-height:1.25; overflow-wrap:anywhere; }
+  .series .n { color:var(--sub); font-size:11px; }
+  .series.on .thumb { outline-color:var(--blue); }
+  .series.on .name { color:var(--blue); }
+
+  .viewer { background:#000; display:grid; grid-template-rows:auto minmax(0,1fr); min-height:0; min-width:0; }
+  .tools { display:flex; align-items:center; gap:8px; padding:12px; justify-content:center; flex-wrap:wrap; }
+  .seg { display:inline-flex; background:rgba(255,255,255,.12); border-radius:9px; padding:2px; }
+  .seg button { border:0; background:none; color:#f5f5f7; padding:5px 12px; border-radius:7px; cursor:pointer;
+                font-size:13px; }
+  .seg button.on { background:rgba(255,255,255,.9); color:#1d1d1f; }
+  .icon { border:0; background:rgba(255,255,255,.12); color:#f5f5f7; width:30px; height:30px; border-radius:8px;
+          cursor:pointer; font-size:15px; }
+  .pill { border:0; background:rgba(255,255,255,.12); color:#f5f5f7; padding:5px 12px; border-radius:999px;
+          cursor:pointer; font-size:13px; }
+  .pill.on { background:#f5f5f7; color:#1d1d1f; }
+  .gap { width:10px; }
+  .views { display:grid; grid-template-columns:minmax(0,1fr); gap:2px; min-height:0; }
+  .views.two { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+  .view { display:grid; grid-template-rows:minmax(0,1fr) auto; min-height:0; min-width:0; }
+  .screen { position:relative; overflow:hidden; touch-action:none; user-select:none; -webkit-user-select:none;
+            outline:none; min-height:0; }
+  .views.two .view.active .screen { box-shadow:inset 0 0 0 2px var(--blue); }
+  .screen img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; transform-origin:center;
+                pointer-events:none; -webkit-user-drag:none; }
+  .ov { position:absolute; color:#d2d2d7; font-size:12px; font-variant-numeric:tabular-nums;
+        text-shadow:0 1px 2px #000; pointer-events:none; }
+  .ov.tl { top:4px; left:16px; } .ov.bl { bottom:6px; left:16px; } .ov.br { bottom:6px; right:16px; }
+  .slider { padding:4px 16px 12px; }
+  .slider input { width:100%; accent-color:#f5f5f7; }
+  .nothing { color:#d2d2d7; display:grid; place-items:center; padding:20px; text-align:center; }
+
+  /* The form: its own scroll, with Send always in reach. */
+  .form { display:grid; grid-template-rows:minmax(0,1fr) auto; min-height:0; background:var(--card);
+          border-left:1px solid var(--line); }
+  .scroll { overflow:auto; padding:18px 20px 8px; }
+  .sent { background:#e9f6ec; color:var(--ok); border-radius:12px; padding:10px 12px; font-size:13px;
+          margin-bottom:16px; }
+  .sent b { font-weight:600; }
+  .already { font-size:12px; color:var(--sub); margin:0 0 14px; }
+  .already ul { margin:2px 0 0; padding-left:16px; }
+  label.f { display:block; font-weight:600; font-size:13px; margin:0 0 6px; }
+  .t { width:100%; border:1px solid var(--line); border-radius:10px; padding:9px 12px; font:inherit; background:#fff; }
+  textarea.t { min-height:80px; resize:vertical; }
+  .note { background:var(--chip); border-radius:12px; padding:10px 12px; font-size:13px; color:#3a3a3c; margin:16px 0; }
+  .target { font-size:13px; color:var(--sub); margin:10px 0 0; }
+  .q { margin:14px 0; border-radius:10px; }
+  .q .lab { font-size:14px; margin-bottom:7px; }
   .req { color:var(--bad); }
-  .opt { display:flex; gap:8px; align-items:flex-start; padding:4px 0; }
-  .opt input { margin-top:3px; width:18px; height:18px; flex:none; }
-  .hint { color:var(--muted); font-size:13px; }
-  .hint a { color:var(--blue); }
-  .banner { background:#fff7e0; border-radius:8px; padding:8px 10px; }
-  textarea, input[type=text] { width:100%; font:inherit; padding:8px; border:1px solid var(--line);
-                               border-radius:8px; }
-  textarea { min-height:80px; }
-  .msg { margin-top:10px; font-weight:600; } .msg.ok { color:var(--ok); } .msg.bad { color:var(--bad); }
-  .reviews { margin:6px 0 0; padding-left:18px; }
+  .hint { font-size:12px; color:var(--sub); margin-top:6px; }
+  .hint a { color:var(--blue); text-decoration:none; }
+  .hint summary { color:var(--blue); cursor:pointer; }
+  .hint details div { margin-top:4px; }
+  .choice { display:flex; background:var(--chip); border-radius:10px; padding:2px; }
+  .choice.stack { flex-direction:column; }
+  .choice button { flex:1; border:0; background:none; padding:7px 6px; border-radius:8px; cursor:pointer; font-size:13px; }
+  .choice.stack button { text-align:left; padding:8px 10px; }
+  .choice button.on { background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.12); font-weight:600; color:var(--blue); }
+  .seq { border:1px solid var(--line); border-radius:14px; padding:12px 14px; margin:12px 0; }
+  .seq.cur { border-color:var(--blue); box-shadow:0 0 0 3px rgba(0,113,227,.12); }
+  .seq .head { display:flex; align-items:baseline; justify-content:space-between; gap:10px; }
+  .seq h3 { font-size:15px; margin:0; }
+  .seq .show { border:0; background:none; color:var(--blue); font-size:12px; cursor:pointer; padding:0; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chips button { border:1px solid var(--line); background:#fff; border-radius:999px; padding:5px 11px; font-size:12px;
+                  cursor:pointer; text-align:left; }
+  .chips button.on { background:#e8f1fc; border-color:var(--blue); color:var(--blue); font-weight:600; }
+  .missing { box-shadow:0 0 0 2px #e0443e; padding:8px; margin-left:-8px; margin-right:-8px; }
+  .missing .ask { color:var(--bad); font-size:12px; margin-top:6px; }
+  .foot { border-top:1px solid var(--line); padding:12px 20px; display:flex; align-items:center; gap:12px; background:#fff; }
+  .prog { flex:1; font-size:12px; color:var(--sub); }
+  .prog.bad { color:var(--bad); font-weight:600; }
+  .bar { height:4px; background:var(--line); border-radius:2px; margin-top:5px; overflow:hidden; }
+  .bar div { height:100%; width:0; background:var(--blue); }
+  .send { border:0; background:var(--blue); color:#fff; padding:10px 18px; border-radius:10px; font-weight:600;
+          cursor:pointer; }
+  .send:disabled { opacity:.5; }
+
+  /* An iPad held upright, and narrow windows: the series as a strip, then the viewer, then the form. */
+  @media (max-width: 1000px), (orientation: portrait) and (max-width: 1100px) {
+    #main.session { grid-template-columns:minmax(0,1fr); grid-template-rows:auto 52vh minmax(0,1fr); }
+    .rail { display:flex; align-items:flex-start; gap:8px; overflow-x:auto; overflow-y:hidden; border-right:0;
+            border-bottom:1px solid var(--line); padding:8px 12px; }
+    .rail h2 { display:none; }
+    .series { width:96px; flex:none; } .series + .series { margin-top:0; }
+    .form { border-left:0; border-top:1px solid var(--line); }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>QC: {dataset}</h1>
-  <button id="back" hidden>&larr; Sessions</button>
-  <form method="post" action="/qc/sign-out"><button type="submit">Sign out</button></form>
+  <button id="back" class="link" hidden>&lsaquo; Sessions</button>
+  <span class="title">{dataset}</span>
+  <span id="meta" class="meta"></span>
+  <span class="end">
+    <span id="days" class="days" hidden></span>
+    <form method="post" action="/qc/sign-out"><button type="submit" class="link">Sign out</button></form>
+  </span>
 </header>
-<main id="main"><p class="muted">Loading ...</p></main>
+<main id="main"><p class="page muted">Loading ...</p></main>
 <script src="/qc/app.js"></script>
 </body>
 </html>
@@ -634,12 +715,17 @@ const $ = (tag, attrs, ...kids) => {
     if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
     else if (v !== null && v !== undefined && v !== false) e.setAttribute(k, v === true ? '' : v);
   }
-  for (const kid of kids.flat()) if (kid !== null && kid !== undefined) e.append(kid);
+  for (const kid of kids.flat(Infinity)) if (kid !== null && kid !== undefined) e.append(kid);
   return e;
 };
 const main = document.getElementById('main');
 const back = document.getElementById('back');
+const meta = document.getElementById('meta');
+const days = document.getElementById('days');
 let form = null;
+const daysLeft = n => n + (n === 1 ? ' day' : ' days') + ' left for QC';
+const remembered = () => { try { return localStorage.getItem('qc-reviewer') || ''; } catch (e) { return ''; } };
+const remember = name => { try { localStorage.setItem('qc-reviewer', name); } catch (e) { /* private browsing */ } };
 
 async function api(path, options) {
   let r;
@@ -650,13 +736,15 @@ async function api(path, options) {
   if (!r.ok) throw new Error(body.message || ('The Pi answered ' + r.status));
   return body;
 }
+const frameUrl = (slice, w) => '/qc/api/frame?i=' + encodeURIComponent(slice[0]) + '&f=' + slice[1] +
+  '&wc=' + w.center.toFixed(2) + '&ww=' + w.width.toFixed(2);
 
 // ---- the sessions ----
 async function showSessions() {
-  back.hidden = true;
-  main.replaceChildren($('p', {class: 'muted'}, 'Loading ...'));
+  back.hidden = true; days.hidden = true; meta.textContent = '';
+  main.className = ''; main.replaceChildren($('p', {class: 'page muted'}, 'Loading ...'));
   let data;
-  try { data = await api('sessions'); } catch (e) { main.replaceChildren($('p', {class: 'msg bad'}, e.message)); return; }
+  try { data = await api('sessions'); } catch (e) { main.replaceChildren($('p', {class: 'page bad'}, e.message)); return; }
   const list = $('div', {class: 'list'});
   if (!data.sessions.length) list.append($('p', {class: 'muted'}, 'No sessions of this dataset are on the Pi for QC.'));
   for (const s of data.sessions) {
@@ -665,10 +753,11 @@ async function showSessions() {
     list.append($('div', {class: 'card', tabindex: 0, onclick: () => openSession(s.id),
                           onkeydown: e => { if (e.key === 'Enter') openSession(s.id); }},
       $('div', {class: 'top'}, $('span', {}, s.when), $('span', {}, 'ID ' + (s.patient_id ?? 'not known')),
-        $('span', {class: 'muted'}, s.days_left + (s.days_left === 1 ? ' day' : ' days') + ' left for QC')),
-      $('div', {class: 'muted'}, sent)));
+        $('span', {}, daysLeft(s.days_left))),
+      $('div', {class: 'sub'}, sent)));
   }
-  main.replaceChildren($('p', {class: 'muted'}, 'Sessions of the last 30 days. Pick one to review it.'), list);
+  main.replaceChildren($('div', {class: 'page'},
+    $('p', {class: 'muted', style: 'margin-top:0'}, 'Sessions of the last 30 days. Pick one to review it.'), list));
 }
 
 // ---- one viewport ----
@@ -676,12 +765,10 @@ class View {
   constructor(session, onActive) {
     this.session = session; this.cache = new Map(); this.onActive = onActive;
     this.img = $('img', {alt: ''});
-    this.title = $('div', {class: 'title'});
-    this.pos = $('span'); this.win = $('span');
-    this.screen = $('div', {class: 'screen', tabindex: 0}, this.img, this.title, $('div', {class: 'overlay'}, this.pos, this.win));
+    this.title = $('div', {class: 'ov tl'}); this.pos = $('div', {class: 'ov bl'}); this.win = $('div', {class: 'ov br'});
+    this.screen = $('div', {class: 'screen', tabindex: 0}, this.img, this.title, this.pos, this.win);
     this.slider = $('input', {type: 'range', min: 0, max: 0, value: 0, 'aria-label': 'Slice'});
-    this.chips = $('div', {class: 'chips'});
-    this.el = $('div', {class: 'view'}, this.chips, this.screen, this.slider);
+    this.el = $('div', {class: 'view'}, this.screen, $('div', {class: 'slider'}, this.slider));
     this.slider.addEventListener('input', () => this.go(+this.slider.value));
     this.screen.addEventListener('wheel', e => this.wheel(e), {passive: false});
     this.screen.addEventListener('pointerdown', e => this.down(e));
@@ -689,27 +776,20 @@ class View {
     for (const t of ['pointerup', 'pointercancel', 'pointerleave']) this.screen.addEventListener(t, e => this.up(e));
     this.screen.addEventListener('focus', () => this.onActive(this));
     this.pointers = new Map();
-    for (const [i, s] of session.series.entries())
-      this.chips.append($('button', {type: 'button', onclick: () => this.pick(i)}, (s.number ? s.number + ' · ' : '') + (s.label || 'Series')));
   }
   pick(i) {
     this.series = this.session.series[i]; this.index = i;
-    [...this.chips.children].forEach((c, n) => c.classList.toggle('on', n === i));
     this.window = Object.assign({}, this.series.window); this.base = Object.assign({}, this.series.window);
     this.zoom = 1; this.panX = 0; this.panY = 0;
     this.slider.max = Math.max(0, this.series.slices.length - 1);
-    this.title.textContent = (this.series.number ? 'Series ' + this.series.number + ': ' : '') + this.series.label;
+    this.title.textContent = (this.series.number ? 'Series ' + this.series.number + ' · ' : '') + this.series.label;
     this.clear(); this.go(Math.floor(this.series.slices.length / 2)); this.preload();
     this.onActive(this);
   }
   clear() { for (const u of this.cache.values()) if (typeof u === 'string') URL.revokeObjectURL(u); this.cache.clear(); }
-  url(n) {
-    const [i, f] = this.series.slices[n];
-    let u = '/qc/api/frame?i=' + encodeURIComponent(i) + '&f=' + f;
-    return u + '&wc=' + this.window.center.toFixed(2) + '&ww=' + this.window.width.toFixed(2);
-  }
+  showWindow() { this.win.textContent = 'W ' + Math.round(this.window.width) + ' · L ' + Math.round(this.window.center); }
   async load(n) {
-    const key = this.url(n);
+    const key = frameUrl(this.series.slices[n], this.window);
     if (this.cache.has(key)) return this.cache.get(key);
     const p = fetch(key, {credentials: 'same-origin'}).then(r => r.ok ? r.blob() : Promise.reject())
       .then(b => { const u = URL.createObjectURL(b); this.cache.set(key, u); return u; })
@@ -722,7 +802,7 @@ class View {
     this.slice = Math.max(0, Math.min(this.series.slices.length - 1, n));
     this.slider.value = this.slice;
     this.pos.textContent = 'Slice ' + (this.slice + 1) + ' / ' + this.series.slices.length;
-    this.win.textContent = 'W ' + Math.round(this.window.width) + ' L ' + Math.round(this.window.center);
+    this.showWindow();
     const want = this.slice, u = await this.load(want);
     if (u && want === this.slice) { this.img.src = u; this.place(); }
   }
@@ -739,15 +819,14 @@ class View {
     this.window = {center, width: Math.max(1, width)};
     clearTimeout(this.timer);
     this.timer = setTimeout(() => { this.clear(); this.go(this.slice); this.preload(); }, 120);
-    this.win.textContent = 'W ' + Math.round(this.window.width) + ' L ' + Math.round(this.window.center);
+    this.showWindow();
   }
   async auto() {
     // From this slice's own pixels: rendered over the full range its bits allow, then the 1st to 99th percentile
     // of what isn't background.
-    if (!this.series) return;
-    const full = 2 ** (this.series.bits || 12), [i, f] = this.series.slices[this.slice];
-    const r = await fetch('/qc/api/frame?i=' + encodeURIComponent(i) + '&f=' + f + '&wc=' + full / 2 + '&ww=' + full,
-                          {credentials: 'same-origin'});
+    if (!this.series || !this.series.slices.length) return;
+    const full = 2 ** (this.series.bits || 12);
+    const r = await fetch(frameUrl(this.series.slices[this.slice], {center: full / 2, width: full}), {credentials: 'same-origin'});
     if (!r.ok) return;
     const bitmap = await createImageBitmap(await r.blob());
     const canvas = document.createElement('canvas');
@@ -761,6 +840,7 @@ class View {
     const lo = (at(0.01) / 255) * full, hi = ((at(0.99) + 1) / 255) * full;
     this.setWindow((lo + hi) / 2, Math.max(hi - lo, full / 256));
   }
+  zoomBy(k) { this.zoom = Math.max(1, Math.min(8, this.zoom * k)); this.place(); }
   reset() {
     this.zoom = 1; this.panX = 0; this.panY = 0; this.place();
     if (this.window.center !== this.base.center || this.window.width !== this.base.width) {
@@ -769,7 +849,7 @@ class View {
   }
   wheel(e) {
     e.preventDefault();
-    if (e.ctrlKey) { this.zoom = Math.max(1, Math.min(8, this.zoom * Math.exp(-e.deltaY / 200))); this.place(); return; }
+    if (e.ctrlKey) { this.zoomBy(Math.exp(-e.deltaY / 200)); return; }
     this.acc = (this.acc || 0) + e.deltaY;
     while (Math.abs(this.acc) >= 40) { this.go(this.slice + Math.sign(this.acc)); this.acc -= 40 * Math.sign(this.acc); }
   }
@@ -784,7 +864,7 @@ class View {
     return p.length === 2 ? Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) : 0;
   }
   move(e) {
-    if (!this.pointers.has(e.pointerId) || !this.start) return;
+    if (!this.pointers.has(e.pointerId) || !this.start || !this.series) return;
     this.pointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
     if (this.pointers.size === 2) {
       if (!this.start.dist) { this.start.dist = this.spread(); this.start.zoom = this.zoom; }
@@ -833,128 +913,195 @@ function visible(answers) {
   return shown;
 }
 
-function buildForm(session, views) {
+// A sequence, from a question's key: quality_t2_axi, artifacts_t2_axi_repeat and so on are all t2_axi.
+const sequenceOf = key => { const m = /(?:^|_)(t\d+w?)_(axi|cor|sag|tra)(?=_|$)/i.exec(key); return m ? [m[1], m[2]] : null; };
+const nameIn = seq => new RegExp('\\b' + seq[0].replace(/w$/i, '') + 'w?\\s+' + seq[1] + '\\b\\s*', 'i');
+const seriesFor = (seq, series) => series.map((s, i) => [s, i]).filter(([s]) =>
+  new RegExp('\\b' + seq[0].replace(/w$/i, '') + 'w?\\b', 'i').test(s.label) && new RegExp('\\b' + seq[1] + '\\b', 'i').test(s.label)).map(([, i]) => i);
+
+function hints(c) {
+  const withHint = (c.values || []).filter(v => v.directive || v.links);
+  if (!withHint.length) return null;
+  const line = v => [v.directive ? v.directive + ' ' : '',
+    v.links ? v.links.urls.map(u => [$('a', {href: u, target: '_blank', rel: 'noopener noreferrer'}, v.links.label + ' ↗'), ' ']) : []];
+  if (withHint.length === 1 && c.type === 'radio') return $('div', {class: 'hint'}, line(withHint[0]));
+  return $('div', {class: 'hint'}, $('details', {}, $('summary', {}, 'What these mean'),
+    withHint.map(v => $('div', {}, $('b', {}, v.label + ': '), line(v)))));
+}
+
+function buildForm(session, views, show, sent) {
   const answers = {};
-  const rows = new Map();
-  const reviewer = $('input', {type: 'text', id: 'reviewer', maxlength: 80, autocomplete: 'name'});
-  reviewer.value = sessionStorage.getItem('qc-reviewer') || '';
-  const target = $('div', {class: 'muted'});
-  const message = $('div', {class: 'msg'});
-  const send = $('button', {type: 'submit', class: 'primary'}, 'Send to GRIP');
-  const el = $('form', {novalidate: true},
-    $('div', {class: 'q'}, $('div', {class: 'label'}, 'Your name ', $('span', {class: 'req'}, '*')), reviewer),
-    target);
-  const hint = v => {
-    const parts = [];
-    if (v.directive) parts.push(v.directive + ' ');
-    if (v.links) for (const u of v.links.urls) parts.push($('a', {href: u, target: '_blank', rel: 'noopener noreferrer'}, v.links.label + ' ↗'), ' ');
-    return parts.length ? $('div', {class: 'hint'}, ...parts) : null;
-  };
-  for (const c of form.components) {
-    const name = 'q_' + c.key;
-    let body;
-    if (!c.type) body = $('div', {class: 'banner'}, c.label || '');
-    else {
-      const label = $('div', {class: 'label'}, c.label || c.key, c.required ? $('span', {class: 'req'}, ' *') : null);
-      let input;
-      if (c.type === 'radio' || c.type === 'selectboxes') {
-        input = $('div', {}, (c.values || []).map(v => {
-          const box = $('input', {type: c.type === 'radio' ? 'radio' : 'checkbox', name, value: v.value});
-          box.addEventListener('change', () => {
-            if (c.type === 'radio') answers[c.key] = v.value;
-            else {
-              const ticked = [...el.querySelectorAll('input[name="' + name + '"]:checked')].map(x => x.value);
-              if (ticked.length) answers[c.key] = ticked; else delete answers[c.key];
-            }
-            refresh();
-          });
-          return $('label', {class: 'opt'}, box, $('span', {}, v.label, hint(v)));
-        }));
-      } else {
-        input = c.type === 'textarea' ? $('textarea', {name, maxlength: 4000}) : $('input', {type: 'text', name, maxlength: 4000});
-        input.addEventListener('input', () => { if (input.value.trim()) answers[c.key] = input.value; else delete answers[c.key]; refresh(); });
-      }
-      body = $('div', {}, label, input);
+  const rows = new Map(), cards = [];
+  const reviewer = $('input', {type: 'text', id: 'reviewer', class: 't', maxlength: 80, autocomplete: 'name'});
+  reviewer.value = remembered();
+  const nameRow = $('div', {class: 'q'}, $('label', {class: 'f', for: 'reviewer'}, 'Your name ', $('span', {class: 'req'}, '*')), reviewer);
+  const target = $('div', {class: 'target'});
+  const scroll = $('div', {class: 'scroll'});
+  if (sent) scroll.append($('div', {class: 'sent'}, '✓ ', $('b', {}, 'Sent by ' + sent.name + ' at ' + sent.at + '.'),
+                                    ' It goes to GRIP with this session. You can send another.'));
+  if (session.reviews.length) scroll.append($('div', {class: 'already'}, 'QC sent for this session:',
+    $('ul', {}, session.reviews.map(r => $('li', {}, r.form + ' by ' + r.reviewer + ', ' + r.at +
+      (r.series ? ' (series ' + ((session.series.find(s => s.uid === r.series) || {}).number || '?') + ')' : ''))))));
+  scroll.append(nameRow);
+  if (form.level === 'series') scroll.append(target);
+  const progress = $('span'), fill = $('div'), prog = $('div', {class: 'prog', 'aria-live': 'polite'}, progress, $('div', {class: 'bar'}, fill));
+  const send = $('button', {type: 'button', class: 'send'}, 'Send to GRIP');
+  const el = $('aside', {class: 'form', 'aria-label': 'QC form'}, scroll, $('div', {class: 'foot'}, prog, send));
+
+  const answered = c => answers[c.key] !== undefined;
+  const set = (c, value) => { if (value === undefined) delete answers[c.key]; else answers[c.key] = value; refresh(); };
+  function input(c) {
+    if (c.type === 'radio') {
+      const values = c.values || [];
+      const long = values.some(v => v.label.length > 22) || values.reduce((n, v) => n + v.label.length, 0) > 44;
+      const box = $('div', {class: 'choice' + (long ? ' stack' : ''), role: 'radiogroup'});
+      for (const v of values) box.append($('button', {type: 'button', 'aria-pressed': 'false', onclick: () => {
+        for (const b of box.children) { b.classList.toggle('on', b.dataset.value === v.value); b.setAttribute('aria-pressed', b.dataset.value === v.value); }
+        set(c, v.value);
+      }, 'data-value': v.value}, v.label));
+      return [box, hints(c)];
     }
-    const row = $('div', {class: 'q'}, body);
-    rows.set(c.key, row); el.append(row);
+    if (c.type === 'selectboxes') {
+      const box = $('div', {class: 'chips', role: 'group'});
+      for (const v of c.values || []) box.append($('button', {type: 'button', 'aria-pressed': 'false', 'data-value': v.value, onclick: e => {
+        const b = e.currentTarget; b.classList.toggle('on'); b.setAttribute('aria-pressed', b.classList.contains('on'));
+        const ticked = [...box.children].filter(x => x.classList.contains('on')).map(x => x.dataset.value);
+        set(c, ticked.length ? ticked : undefined);
+      }}, v.label));
+      return [box, hints(c)];
+    }
+    const box = c.type === 'textarea' ? $('textarea', {class: 't', maxlength: 4000}) : $('input', {type: 'text', class: 't', maxlength: 4000});
+    box.addEventListener('input', () => set(c, box.value.trim() ? box.value : undefined));
+    return [box];
   }
-  el.append(send, message);
+  const bySeq = new Map();
+  for (const c of form.components) {
+    const seq = c.type ? sequenceOf(c.key) : null;
+    let card = seq ? bySeq.get(seq.join('_').toLowerCase()) : null;
+    if (seq && !card) {
+      const found = (form.components.find(x => sequenceOf(x.key) && sequenceOf(x.key).join('_').toLowerCase() === seq.join('_').toLowerCase()
+                                               && nameIn(seq).test(x.label || '')) || {}).label;
+      const heading = found ? nameIn(seq).exec(found)[0].trim() : (seq[0] + ' ' + seq[1]).toUpperCase();
+      const matches = seriesFor(seq, session.series);
+      let next = 0;
+      const head = $('div', {class: 'head'}, $('h3', {}, heading),
+        matches.length ? $('button', {type: 'button', class: 'show', onclick: () => {
+          const i = matches[next % matches.length]; next++; show(i); }}, 'Show in viewer') : null);
+      card = {seq, matches, el: $('div', {class: 'seq'}, head)};
+      bySeq.set(seq.join('_').toLowerCase(), card); cards.push(card); scroll.append(card.el);
+    }
+    let row;
+    if (!c.type) row = $('div', {class: 'note'}, c.label || '');
+    else {
+      const text = card ? (c.label || c.key).replace(nameIn(card.seq), '') : (c.label || c.key);
+      row = $('div', {class: 'q'}, $('div', {class: 'lab'}, text, c.required ? $('span', {class: 'req'}, ' *') : null), input(c));
+    }
+    rows.set(c.key, row);
+    (card ? card.el : scroll).append(row);
+  }
+
   function refresh() {
-    const shown = new Set(visible(answers).map(c => c.key));
-    for (const [k, row] of rows) row.hidden = !shown.has(k);
+    const shown = visible(answers);
+    const keys = new Set(shown.map(c => c.key));
+    for (const [k, row] of rows) row.hidden = !keys.has(k);
+    for (const card of cards) card.el.hidden = ![...card.el.children].some(x => x.classList.contains('q') && !x.hidden);
+    const needed = shown.filter(c => c.type && c.required);
+    const done = needed.filter(answered).length;
+    prog.className = 'prog';
+    progress.textContent = done + ' of ' + needed.length + ' answered';
+    fill.style.width = needed.length ? (100 * done / needed.length) + '%' : '100%';
+    for (const c of needed) if (answered(c)) unmark(rows.get(c.key));
+    if (reviewer.value.trim()) unmark(nameRow);
   }
+  function mark(row) {
+    if (row.classList.contains('missing')) return;
+    row.classList.add('missing');
+    row.append($('div', {class: 'ask'}, row === nameRow ? 'Please type your name.' : 'Please answer this one.'));
+  }
+  function unmark(row) { if (row.classList.contains('missing')) { row.classList.remove('missing'); row.querySelector('.ask')?.remove(); } }
+  reviewer.addEventListener('input', () => { if (reviewer.value.trim()) unmark(nameRow); });
+
   function seriesTarget() {
-    if (form.level !== 'series') { target.textContent = 'One form for the whole session.'; return null; }
-    const s = views[0].series;
+    if (form.level !== 'series') return null;
+    const s = views[0] && views[0].series;
     target.textContent = s ? 'This form is about series ' + (s.number || '') + ': ' + s.label + ' (the left image).' : 'Pick a series.';
     return s ? s.uid : null;
   }
-  el.addEventListener('submit', async e => {
-    e.preventDefault();
-    message.className = 'msg'; message.textContent = '';
+  function shownSeries(indexes) {
+    for (const card of cards) card.el.classList.toggle('cur', card.matches.some(i => indexes.includes(i)));
+    seriesTarget();
+  }
+  send.addEventListener('click', async () => {
     const shown = new Set(visible(answers).map(c => c.key));
-    const sent = {};
-    for (const k of shown) if (answers[k] !== undefined) sent[k] = answers[k];
-    const missing = form.components.find(c => c.type && c.required && shown.has(c.key) && sent[c.key] === undefined);
-    if (!reviewer.value.trim()) { message.className = 'msg bad'; message.textContent = 'Please type your name.'; reviewer.focus(); return; }
-    if (missing) { message.className = 'msg bad'; message.textContent = 'Please answer: ' + (missing.label || missing.key); rows.get(missing.key).scrollIntoView({block: 'center'}); return; }
-    sessionStorage.setItem('qc-reviewer', reviewer.value.trim());
+    const out = {};
+    for (const k of shown) if (answers[k] !== undefined) out[k] = answers[k];
+    const missing = [];
+    if (!reviewer.value.trim()) missing.push(nameRow);
+    for (const c of form.components) if (c.type && c.required && shown.has(c.key) && out[c.key] === undefined) missing.push(rows.get(c.key));
+    if (missing.length) {
+      missing.forEach(mark);
+      missing[0].scrollIntoView({block: 'center', behavior: 'smooth'});
+      prog.className = 'prog bad';
+      progress.textContent = missing.length === 1 ? 'One answer is missing.' : missing.length + ' answers are missing.';
+      return;
+    }
+    const name = reviewer.value.trim();
     send.disabled = true;
     try {
       const r = await api('submit', {method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({session: session.id, series: seriesTarget(), reviewer: reviewer.value, answers: sent})});
-      message.className = 'msg ok';
-      message.textContent = 'Sent. It goes to GRIP with this session.';
-      session.reviews = r.reviews; showReviews(session);
-      for (const k of Object.keys(answers)) delete answers[k];
-      el.querySelectorAll('input[type=radio], input[type=checkbox]').forEach(x => { x.checked = false; });
-      el.querySelectorAll('textarea, input[type=text]:not(#reviewer)').forEach(x => { x.value = ''; });
-      refresh();
-    } catch (err) { message.className = 'msg bad'; message.textContent = err.message; }
-    finally { send.disabled = false; }
+        body: JSON.stringify({session: session.id, series: seriesTarget(), reviewer: name, answers: out})});
+      remember(name);
+      session.reviews = r.reviews;
+      const at = new Date().toTimeString().slice(0, 5);
+      const fresh = buildForm(session, views, show, {name, at});
+      el.replaceWith(fresh.el); current = fresh;
+      fresh.shownSeries(views.map(v => v.index));
+    } catch (err) {
+      prog.className = 'prog bad'; progress.textContent = err.message;
+      send.disabled = false;
+    }
   });
   refresh();
-  return {el, seriesTarget};
+  return {el, seriesTarget, shownSeries};
 }
-
-const reviewsBox = $('div');
-function showReviews(session) {
-  reviewsBox.replaceChildren(session.reviews.length
-    ? $('ul', {class: 'reviews'}, session.reviews.map(r => $('li', {}, r.form + ' by ' + r.reviewer + ', ' + r.at +
-        (r.series ? ' (series ' + ((session.series.find(s => s.uid === r.series) || {}).number || '?') + ')' : ''))))
-    : $('div', {class: 'muted'}, 'No QC sent yet for this session.'));
-}
+let current = null;
 
 async function openSession(id) {
-  main.replaceChildren($('p', {class: 'muted'}, 'Loading ...'));
+  main.className = ''; main.replaceChildren($('p', {class: 'page muted'}, 'Loading ...'));
   let session;
   try {
     [session, form] = await Promise.all([api('session?id=' + id), form ? Promise.resolve(form) : api('form')]);
-  } catch (e) { main.replaceChildren($('p', {class: 'msg bad'}, e.message)); return; }
+  } catch (e) { main.replaceChildren($('p', {class: 'page bad'}, e.message)); return; }
   back.hidden = false;
-  let active = null, f = null;
+  meta.textContent = session.when + ' · ID ' + (session.patient_id ?? 'not known');
+  days.textContent = daysLeft(session.days_left); days.hidden = false;
   const views = [];
-  const setActive = v => { active = activeView = v; views.forEach(x => x.el.classList.toggle('active', x === v)); if (f) f.seriesTarget(); };
+  let active = null;
+  const rail = $('nav', {class: 'rail', 'aria-label': 'Series'}, $('h2', {}, 'Series'));
+  const thumbs = session.series.map((s, i) => {
+    const middle = s.slices[Math.floor(s.slices.length / 2)];
+    const b = $('button', {type: 'button', class: 'series', onclick: () => (active || views[0]).pick(i)},
+      $('div', {class: 'thumb'}, middle ? $('img', {src: frameUrl(middle, s.window), alt: '', loading: 'lazy'}) : null),
+      $('div', {class: 'name'}, s.number ? $('span', {class: 'n'}, s.number + ' ') : null, $('b', {}, s.label || 'Series'),
+        $('br'), $('span', {class: 'n'}, s.slices.length + (s.slices.length === 1 ? ' slice' : ' slices'))));
+    rail.append(b);
+    return b;
+  });
+  const shown = () => {
+    thumbs.forEach((b, i) => b.classList.toggle('on', !!active && active.index === i));
+    if (current) current.shownSeries(views.map(v => v.index));
+  };
+  const setActive = v => { active = activeView = v; views.forEach(x => x.el.classList.toggle('active', x === v)); shown(); };
   views.push(new View(session, setActive));
-  f = buildForm(session, views);
   const box = $('div', {class: 'views'}, views[0].el);
-  const tools = $('div', {class: 'tools'});
-  const toolButtons = {};
-  const autoButton = $('button', {type: 'button', title: 'Set the contrast from this slice', hidden: tool !== 'contrast',
+  const autoButton = $('button', {type: 'button', class: 'pill', title: 'Set the contrast from this slice', hidden: tool !== 'contrast',
                                   onclick: () => (active || views[0]).auto()}, 'Auto');
-  for (const [k, label] of [['scroll', 'Scroll'], ['contrast', 'Contrast'], ['move', 'Move']]) {
-    toolButtons[k] = $('button', {type: 'button', class: k === tool ? 'on' : '', onclick: () => {
-      tool = k; for (const [n, b] of Object.entries(toolButtons)) b.classList.toggle('on', n === k);
-      autoButton.hidden = k !== 'contrast'; }}, label);
-    tools.append(toolButtons[k]);
-    if (k === 'contrast') tools.append(autoButton);
-  }
-  tools.append(
-    $('button', {type: 'button', onclick: () => { const v = active || views[0]; v.zoom = Math.min(8, v.zoom * 1.25); v.place(); }}, 'Zoom +'),
-    $('button', {type: 'button', onclick: () => { const v = active || views[0]; v.zoom = Math.max(1, v.zoom / 1.25); v.place(); }}, 'Zoom −'),
-    $('button', {type: 'button', onclick: () => (active || views[0]).reset()}, 'Reset'));
-  const compare = $('button', {type: 'button', onclick: () => {
+  const seg = $('div', {class: 'seg', role: 'group', 'aria-label': 'Drag to'});
+  for (const [k, label] of [['scroll', 'Scroll'], ['contrast', 'Contrast'], ['move', 'Move']])
+    seg.append($('button', {type: 'button', class: k === tool ? 'on' : '', onclick: e => {
+      tool = k; for (const b of seg.children) b.classList.toggle('on', b === e.currentTarget);
+      autoButton.hidden = k !== 'contrast'; }}, label));
+  const compare = $('button', {type: 'button', class: 'pill', onclick: () => {
     if (views.length === 1) {
       const v = new View(session, setActive); views.push(v); box.append(v.el); box.classList.add('two');
       v.pick(Math.min(views[0].index + 1, session.series.length - 1)); compare.classList.add('on');
@@ -962,15 +1109,17 @@ async function openSession(id) {
       const v = views.pop(); v.clear(); v.el.remove(); box.classList.remove('two'); compare.classList.remove('on'); setActive(views[0]);
     }
   }}, 'Side by side');
-  if (session.series.length) tools.append(compare);
-  showReviews(session);
-  const head = $('div', {class: 'panel'},
-    $('div', {}, $('b', {}, session.when), ' · ID ' + (session.patient_id ?? 'not known') + ' · ' + session.days_left + ' days left for QC'),
-    $('div', {class: 'muted'}, 'QC sent:'), reviewsBox);
-  const left = $('div', {}, head, $('div', {class: 'panel', style: 'margin-top:12px'},
-    session.series.length ? [tools, box, $('div', {class: 'hint'}, 'Scroll with the mouse wheel, the arrow keys, the slider, or by dragging (Scroll). Contrast: drag left and right for width, up and down for level, or press Auto. Pinch or Ctrl + wheel to zoom.')]
-                          : $('p', {class: 'muted'}, 'No images of this session are kept on the Pi any more.')));
-  main.replaceChildren($('div', {class: 'work'}, left, $('div', {class: 'panel'}, $('h2', {style: 'margin:0 0 6px;font-size:18px'}, 'QC form'), f.el)));
+  const tools = $('div', {class: 'tools'}, seg, autoButton, $('span', {class: 'gap'}),
+    $('button', {type: 'button', class: 'icon', title: 'Zoom out', 'aria-label': 'Zoom out', onclick: () => (active || views[0]).zoomBy(1 / 1.25)}, '−'),
+    $('button', {type: 'button', class: 'icon', title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => (active || views[0]).zoomBy(1.25)}, '+'),
+    $('button', {type: 'button', class: 'pill', onclick: () => (active || views[0]).reset()}, 'Reset'),
+    session.series.length > 1 ? [$('span', {class: 'gap'}), compare] : null);
+  const viewer = $('section', {class: 'viewer', 'aria-label': 'Viewer'},
+    session.series.length ? [tools, box] : $('div', {class: 'nothing'}, 'No images of this session are kept on the Pi any more.'));
+  const showIn = i => (active || views[0]).pick(i);
+  current = buildForm(session, views, showIn, null);
+  main.className = 'session';
+  main.replaceChildren(rail, viewer, current.el);
   if (session.series.length) views[0].pick(0);
 }
 
@@ -981,6 +1130,6 @@ document.addEventListener('keydown', e => {
   if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { view.go(view.slice - 1); e.preventDefault(); }
   if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { view.go(view.slice + 1); e.preventDefault(); }
 });
-back.addEventListener('click', () => { activeView = null; showSessions(); });
+back.addEventListener('click', () => { activeView = null; current = null; showSessions(); });
 showSessions();
 """
