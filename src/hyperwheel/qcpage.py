@@ -35,7 +35,7 @@ from . import qc
 from .config import Routing, SiteConfig
 from .ids import is_uid, quote_path
 from .orthanc import OrthancClient, OrthancError, OrthancNotFound
-from .state import Store
+from .state import Store, Study, _make
 from .viewer import (ADDRESSES, MAX_PASSWORD, SHARED_FAILURES, BaseHandler, Gate, Sessions, SharedFailures,
                      SystemHashes, _nobody, make_server, same_origin, tls_context)
 
@@ -131,31 +131,27 @@ class QcPage:
         return pid
 
     def sessions_of(self, dataset: str) -> list[dict]:
+        """One query for the sessions, one for the QC already sent."""
         now = self.clock()
         with self._store() as store:
-            rows = store.qc_sessions(dataset, now)
-            reviews = self._reviews(store, [r["id"] for r in rows])
-            out = []
-            for row in rows:
-                study = store.study(row["id"])
-                out.append({"id": study.id, "when": _when(study.study_date, study.study_time),
-                            "patient_id": self._patient_id(store, study),
-                            "days_left": qc.days_left(row["qc_until"], now),
-                            "reviews": reviews.get(study.study_uid, [])})
-        return out
+            studies = [(_make(Study, row), row["qc_until"]) for row in store.qc_sessions(dataset, now)]
+            reviews = self._reviews(store, {s.study_uid: s.id for s, _ in studies})
+            return [{"id": s.id, "when": _when(s.study_date, s.study_time), "patient_id": self._patient_id(store, s),
+                     "days_left": qc.days_left(until, now), "reviews": reviews.get(s.study_uid, [])}
+                    for s, until in studies]
 
-    def _reviews(self, store: Store, study_ids: list[int]) -> dict[str, list[dict]]:
-        """QC sent for these sessions, by StudyInstanceUID: those filed, then those still in the inbox."""
-        uids = {store.study(i).study_uid: i for i in study_ids}
+    def _reviews(self, store: Store, sessions: dict[str, int]) -> dict[str, list[dict]]:
+        """QC sent for these sessions (StudyInstanceUID: id), by StudyInstanceUID: those filed, then those still in
+        the inbox."""
         out: dict[str, list[dict]] = {}
         at = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))  # noqa: E731
-        by_id = {i: u for u, i in uids.items()}
-        for r in store.qc_reviews(*study_ids):
-            out.setdefault(by_id[r["study_id"]], []).append(
+        uid_of = {i: u for u, i in sessions.items()}
+        for r in store.qc_reviews(*sessions.values()):
+            out.setdefault(uid_of[r["study_id"]], []).append(
                 {"form": r["form"], "reviewer": r["reviewer"], "series": r["series_uid"], "at": at(r["submitted_at"])})
         for body in qc.in_inbox(self.inbox):
             uid = body.get("study_instance_uid")
-            if uid in uids and isinstance(body.get("submitted_at"), (int, float)):
+            if uid in sessions and isinstance(body.get("submitted_at"), (int, float)):
                 out.setdefault(uid, []).append({"form": str(body.get("form")), "reviewer": str(body.get("reviewer")),
                                                 "series": body.get("series_uid"), "at": at(body["submitted_at"])})
         return out
@@ -184,7 +180,7 @@ class QcPage:
         with self._store() as store:
             study = self._study(store, dataset, study_id)
             series = self._series(store, study)
-            reviews = self._reviews(store, [study.id]).get(study.study_uid, [])
+            reviews = self._reviews(store, {study.study_uid: study.id}).get(study.study_uid, [])
             patient_id = self._patient_id(store, study)
             until = self._live(store, study.id, self.clock())[0]["until"]
         orthanc = self.orthanc()
@@ -277,7 +273,7 @@ class QcPage:
             except OSError as e:
                 log.error("QC page: a form for %s couldn't be saved in the inbox (%s)", dataset, e)
                 raise Refused(503, NOT_SAVED) from None
-            return {"reviews": self._reviews(store, [study.id]).get(study.study_uid, [])}
+            return {"reviews": self._reviews(store, {study.study_uid: study.id}).get(study.study_uid, [])}
 
     # ---- the requests ----------------------------------------------------------------------------------------
 

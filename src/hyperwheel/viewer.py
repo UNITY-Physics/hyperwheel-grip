@@ -182,6 +182,10 @@ class SharedFailures(Failures):
             with super().edit() as data:
                 yield data
             return
+        try:
+            os.fchmod(fd, 0o660)  # the services' umask takes the group's write away, and both must write
+        except OSError:
+            pass  # made by the other sign-in, which has set it already
         with self._lock, os.fdopen(fd, "r+") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             try:

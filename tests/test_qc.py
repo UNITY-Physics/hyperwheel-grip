@@ -340,14 +340,15 @@ def test_the_session_list_is_one_query_however_many_sessions(page, env):
     class Counting(original):
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
-            self._db.set_trace_callback(lambda sql: queries.append(sql) if "qc_copies" in sql else None)
+            self._db.set_trace_callback(lambda sql: queries.append(sql) if sql.lstrip().startswith("SELECT") else None)
 
     qcpage.Store = Counting
     try:
+        queries.clear()  # opening the store reads its schema version
         assert len(p.sessions_of(PROJECT)) == 31
     finally:
         qcpage.Store = original
-    assert len(queries) == 1
+    assert len(queries) == 2  # the sessions, and the QC already sent
 
 
 def test_another_datasets_session_series_or_image_is_refused_by_id(page):
@@ -555,6 +556,19 @@ def test_each_sign_in_opens_only_its_own_page(served):
     assert call(oe2_port, "GET", "/studies", headers={"Cookie": "hyperwheel_viewer=" + qc_cookie.split("=", 1)[1],
                                                       "Accept": "application/json"})[0].status == 401
     assert call(port, "GET", "/qc/api/sessions", headers=both)[0].status == 200
+
+
+def test_the_shared_count_can_be_written_by_the_other_sign_in_whatever_the_umask(tmp_path):
+    import os
+    import stat
+    old = os.umask(0o022)  # as systemd runs the services
+    try:
+        shared = viewer.SharedFailures(tmp_path / "failures.json")
+        with shared.edit() as data:
+            data["10.0.0.1"] = (1, 5.0)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / "failures.json").stat().st_mode) == 0o660
 
 
 def test_wrong_passwords_are_counted_once_across_both_sign_ins(served):
