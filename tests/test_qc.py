@@ -464,7 +464,7 @@ def test_forms_from_grip_become_the_exporters_long_csv(tmp_path):
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
     common = {"form_sha256": "x", "study_instance_uid": "1.2.3", "study_date": "20261207", "study_time": "101502.5",
-              "patient_id": "P-1", "dataset": "kcl-sandbox", "submitted_at": "2026-12-07T14:30:12Z", "pi": "dev"}
+              "patient_id": "P-1", "dataset": "site-a-sandbox", "submitted_at": "2026-12-07T14:30:12Z", "pi": "dev"}
     (tmp_path / "qc_clinical-qc_20261207_143012.json").write_text(json.dumps({
         **common, "form": "clinical-qc", "reviewer": "Dr A",
         "answers": {"quality_t2_axi": "1", "artifacts_t2_axi": ["motion", "zipper"]}}))
@@ -478,7 +478,7 @@ def test_forms_from_grip_become_the_exporters_long_csv(tmp_path):
         ("Clinical QC", "", "artifacts_t2_axi", "['motion', 'zipper']"),
         ("QC", "7_T2_AXI_Fast", "reviewer", "Dr B"), ("QC", "7_T2_AXI_Fast", "quality", "0")]
     assert {(r["Session Label"], r["Session Timestamp"], r["Subject Label"], r["Project Label"]) for r in got} == {
-        ("2026-12-07_10_15_02", "2026-12-07T10:15:02", "P-1", "kcl-sandbox")}
+        ("2026-12-07_10_15_02", "2026-12-07T10:15:02", "P-1", "site-a-sandbox")}
     assert got[0]["formresponse.id"] == "qc_clinical-qc_20261207_143012.json" and got[0]["session.id"] == "1.2.3"
 
 

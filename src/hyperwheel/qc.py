@@ -11,7 +11,7 @@ Settings, all outside the release:
 
 - ``/etc/hyperwheel/qc.toml``: each QC dataset's form and level (one form per session, or one per series)::
 
-      [datasets.KCL-Sandbox]
+      [datasets.SiteA-Sandbox]
       form = "clinical-qc"     # the file qc-forms/clinical-qc.json
       level = "session"        # or "series"
 
