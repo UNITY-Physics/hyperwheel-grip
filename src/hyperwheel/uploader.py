@@ -403,13 +403,13 @@ class Uploader:
         try:
             size = os.stat(f.path or "").st_size
         except OSError as e:
-            self._refuse(f, "LOCAL_FILE_MISSING", f"staged RRDF file can't be read ({e.strerror})")
+            self._refuse(f, "LOCAL_FILE_MISSING", f"staged {_label(f)} can't be read ({e.strerror})")
             return
         if size != f.size:
-            self._refuse(f, "LOCAL_FILE_CHANGED", "staged RRDF file has a different size from when it was pulled")
+            self._refuse(f, "LOCAL_FILE_CHANGED", f"staged {_label(f)} has a different size from when it was pulled")
             return
         if size == 0:
-            self._refuse(f, "RAW_FILE_EMPTY", "RRDF file is empty (kept for a person to check)")
+            self._refuse(f, "RAW_FILE_EMPTY", f"{_label(f)} is empty (kept for a person to check)")
             return
         if f.sha256 is None:  # pulled by a release that didn't hash raw files: hash it now, to check GRIP's copy
             f = self.store.update_file(f.id, sha256=sha256_file(f.path or ""))
@@ -430,7 +430,7 @@ class Uploader:
                 offset = last_chunk_start
             elif same_size and 0 < progress.offset < size:
                 offset = progress.offset
-                log.info("RRDF file %s: GRIP has %d of %d bytes, continuing from there", f.name, offset, size)
+                log.info("%s %s: GRIP has %d of %d bytes, continuing from there", _label(f), f.name, offset, size)
             else:
                 # Nothing on GRIP, a different size, or GRIP dropped the partial upload:
                 # send the whole file again (it overwrites). Not a problem, so no flag.
@@ -440,10 +440,10 @@ class Uploader:
             self._park(f, str(e))
         except Refused as e:
             if e.invalid_name:
-                self._refuse(f, "RAW_NAME_REFUSED", f"GRIP refused the name of RRDF file {f.name} as invalid. RRDF "
+                self._refuse(f, "RAW_NAME_REFUSED", f"GRIP refused the name of {_label(f)} {f.name} as invalid. RRDF "
                                                     "files are never renamed, so tell your Hyperwheel admin")
             else:
-                self._refuse(f, "RAW_REFUSED", f"GRIP refused RRDF file {f.name}: {e}")
+                self._refuse(f, "RAW_REFUSED", f"GRIP refused {_label(f)} {f.name}: {e}")
         except (KeyProblem, KeyRejected, AuthFailed):
             self._park(f, "GRIP key not working")
             raise
@@ -484,18 +484,18 @@ class Uploader:
                         raise
                     if e.no_answer and self._chunk_bytes > self.settings.min_chunk_bytes:
                         self._chunk_bytes = max(self.settings.min_chunk_bytes, self._chunk_bytes // 2)
-                        log.warning("RRDF file %s: no answer for a chunk of %d KiB. Trying again, with chunks of "
-                                    "at most %d KiB", f.name, len(chunk) // 1024, self._chunk_bytes // 1024)
+                        log.warning("%s %s: no answer for a chunk of %d KiB. Trying again, with chunks of "
+                                    "at most %d KiB", _label(f), f.name, len(chunk) // 1024, self._chunk_bytes // 1024)
                     else:
-                        log.warning("RRDF file %s: %s. Trying again", f.name, e)
+                        log.warning("%s %s: %s. Trying again", _label(f), f.name, e)
                     self.sleep(e.retry_after if e.retry_after is not None else api.http.backoff(failures))
                     continue
                 except Refused as e:
                     if restarted or e.invalid_name:
                         raise
                     # GRIP wouldn't take the rest of an earlier upload: send it in full instead.
-                    log.info("RRDF file %s: GRIP refused continuing at byte %d (HTTP %d). Sending it in full",
-                             f.name, offset, e.status)
+                    log.info("%s %s: GRIP refused continuing at byte %d (HTTP %d). Sending it in full",
+                             _label(f), f.name, offset, e.status)
                     restarted, resent_last, offset = True, False, 0
                     self.store.update_file(f.id, upload_offset=0)
                     continue
@@ -509,8 +509,8 @@ class Uploader:
                     if took > self.settings.target_chunk_s and self._chunk_bytes > self.settings.min_chunk_bytes:
                         self._chunk_bytes = max(self.settings.min_chunk_bytes, self._chunk_bytes // 2)
                         good = 0
-                        log.info("RRDF file %s: a chunk of %d KiB took %.0f s. Chunks of at most %d KiB from now",
-                                 f.name, len(chunk) // 1024, took, self._chunk_bytes // 1024)
+                        log.info("%s %s: a chunk of %d KiB took %.0f s. Chunks of at most %d KiB from now",
+                                 _label(f), f.name, len(chunk) // 1024, took, self._chunk_bytes // 1024)
                     elif took <= self.settings.target_chunk_s / 4 and len(chunk) >= self._chunk_bytes:
                         good += 1
                         if good >= 8 and self._chunk_bytes < self.settings.chunk_bytes:
@@ -523,8 +523,8 @@ class Uploader:
                         if got is None:
                             # GRIP may not list its checksum yet: checked again on the next round (_check_raw).
                             self.store.move_file(f.id, "stored", upload_offset=size, last_error=None)
-                            log.info("RRDF file %s of study %s: on GRIP, but no checksum from GRIP yet. Checking "
-                                     "again on the next round", f.name, study.study_uid)
+                            log.info("%s %s of study %s: on GRIP, but no checksum from GRIP yet. Checking "
+                                     "again on the next round", _label(f), f.name, study.study_uid)
                             return
                         if got.matches(f.sha256 or "", size):
                             self._confirmed(f, upload_offset=size)
@@ -533,7 +533,7 @@ class Uploader:
                             # A speed only when this try sent the whole file once, with no retry (not resumed,
                             # not sent again, no wait for GRIP).
                             rate = speed.measured(accepted, seconds) if accepted == size and not retried else None
-                            log.info("RRDF file %s of study %s: on GRIP, checksum matches (%s)", f.name,
+                            log.info("%s %s of study %s: on GRIP, checksum matches (%s)", _label(f), f.name,
                                      study.study_uid, speed.describe(size, seconds, rate))
                             self._delete_local(self.store.file(f.id))
                             if rate is not None:
@@ -542,11 +542,11 @@ class Uploader:
                         resets += 1
                         self.store.update_file(f.id, checksum_resets=resets, upload_offset=0)
                         if resets > CHECKSUM_RESENDS:
-                            self._refuse(f, "RAW_CHECKSUM", f"GRIP's copy of RRDF file {f.name} doesn't match the "
+                            self._refuse(f, "RAW_CHECKSUM", f"GRIP's copy of {_label(f)} {f.name} doesn't match the "
                                                             "Pi's, even after sending it again")
                             return
-                        log.warning("RRDF file %s: GRIP's copy doesn't match the Pi's. Sending it again from the "
-                                    "start", f.name)
+                        log.warning("%s %s: GRIP's copy doesn't match the Pi's. Sending it again from the "
+                                    "start", _label(f), f.name)
                         restarted, resent_last, offset = True, False, 0
                         continue
                     new_offset = result.offset if result.offset is not None else offset + len(chunk)
@@ -560,7 +560,7 @@ class Uploader:
                     if result.offset is None or conflicts > 3:
                         self._park(f, "GRIP's upload offset keeps disagreeing")
                         return
-                    log.info("RRDF file %s: GRIP has %d bytes, continuing from there", f.name, result.offset)
+                    log.info("%s %s: GRIP has %d bytes, continuing from there", _label(f), f.name, result.offset)
                     offset = result.offset
                     if offset == 0:
                         restarted = True
@@ -571,7 +571,7 @@ class Uploader:
                     if resets >= 2:
                         self._refuse(f, "RAW_CHECKSUM", f"GRIP reported a checksum mismatch for {f.name} twice")
                         return
-                    log.warning("RRDF file %s: checksum mismatch reported by GRIP, starting again from 0", f.name)
+                    log.warning("%s %s: checksum mismatch reported by GRIP, starting again from 0", _label(f), f.name)
                     offset = 0
                     resent_last = False
         self._park(f, "upload did not finish")
@@ -597,21 +597,21 @@ class Uploader:
             if got is not None and _reported(got) and got.matches(f.sha256 or "", f.size or -1):
                 self._confirmed(f, upload_offset=f.size)
                 self._report.confirmed += 1
-                log.info("RRDF file %s of study %s: on GRIP, checksum matches", f.name, study.study_uid)
+                log.info("%s %s of study %s: on GRIP, checksum matches", _label(f), f.name, study.study_uid)
                 self._delete_local(self.store.file(f.id))
             elif got is None or not _reported(got):
                 if self._just_stored(f):
-                    log.info("RRDF file %s of study %s: GRIP doesn't list its checksum yet. Checking again on the "
-                             "next round", f.name, study.study_uid)
+                    log.info("%s %s of study %s: GRIP doesn't list its checksum yet. Checking again on the "
+                             "next round", _label(f), f.name, study.study_uid)
                 else:
-                    self._refuse(f, "NO_CHECKSUM", f"GRIP stored RRDF file {f.name} but gave no checksum for it, "
+                    self._refuse(f, "NO_CHECKSUM", f"GRIP stored {_label(f)} {f.name} but gave no checksum for it, "
                                                    "so the Pi can't check GRIP's copy. Tell your Hyperwheel admin")
             elif f.checksum_resets >= CHECKSUM_RESENDS:
-                self._refuse(f, "RAW_CHECKSUM", f"GRIP's copy of RRDF file {f.name} doesn't match the Pi's, even "
+                self._refuse(f, "RAW_CHECKSUM", f"GRIP's copy of {_label(f)} {f.name} doesn't match the Pi's, even "
                                                 "after sending it again")
             else:
-                log.warning("RRDF file %s: GRIP's copy doesn't match the Pi's. Sending it again from the start",
-                            f.name)
+                log.warning("%s %s: GRIP's copy doesn't match the Pi's. Sending it again from the start",
+                            _label(f), f.name)
                 self.store.move_file(f.id, "pulled", checksum_resets=f.checksum_resets + 1, upload_offset=0,
                                      last_error="GRIP's copy doesn't match the Pi's copy")
 

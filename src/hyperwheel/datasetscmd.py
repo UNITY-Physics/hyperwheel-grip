@@ -66,6 +66,7 @@ except ImportError:  # pragma: no cover
 
 SERVICE = "hyperwheel.service"
 DASHBOARD = "hyperwheel-dashboard.service"
+QC_PAGE = "hyperwheel-qc.service"
 ROUTING = Path("/etc/hyperwheel/routing.toml")
 UPDATE_LOCK = Path("/var/lib/hyperwheel-update/.installing")  # held by the updater while it installs
 CHECK_LOCK = Path("/var/lib/hyperwheel-update/.lock")  # held by the updater for its whole check
@@ -204,6 +205,10 @@ class Datasets:
                                                                 capture_output=True)
     restart_dashboard: Callable[[], None] = lambda: subprocess.run(["systemctl", "try-restart", DASHBOARD],
                                                                     capture_output=True)
+    restart_qc_page: Callable[[], None] = lambda: subprocess.run(["systemctl", "try-restart", QC_PAGE],
+                                                                  capture_output=True)
+    qc_settings: Path = Path("/etc/hyperwheel/qc.toml")
+    qc_passwords: Path = Path("/etc/hyperwheel/qc-passwords.json")
     update_lock: Path = UPDATE_LOCK
     clock: Callable[[], float] = time.time
     check_lock: Path = CHECK_LOCK
@@ -817,6 +822,7 @@ class Datasets:
                 raise Stop(f"{label}'s sessions were cleared, but the dataset couldn't be taken off this Pi. To "
                            "finish, type: hyperwheel datasets remove") from None
             self.keys.path(project.name).unlink(missing_ok=True)
+            self._forget_qc(project)
         finally:
             self._close(store)
         folder = self.site.staging_dir / project.name
@@ -826,6 +832,16 @@ class Datasets:
                                           "on this Pi." if drop else ""))
         self.c.say("To see the datasets left, type: hyperwheel datasets list")
         return 0
+
+    def _forget_qc(self, project: Project) -> None:
+        """Its QC password and settings go with it. The QC page restarts, so nobody stays signed in to it."""
+        from . import qc
+        try:
+            if qc.forget_dataset(project.name, self.qc_settings, self.qc_passwords):
+                self.restart_qc_page()
+        except OSError as e:
+            raise Stop(f"{project.label} was removed, but its QC password couldn't be cleared ({e.strerror}). Ask "
+                       "your Hyperwheel admin.") from None
 
     def _raw_unknown(self, project: Project, drop: list, archive: list) -> int:
         """How many of its sessions the Pi hasn't checked the scanner for raw data yet: none checked, or the

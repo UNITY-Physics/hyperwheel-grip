@@ -141,6 +141,7 @@ def _main(argv: list[str]) -> int:
     print("Orthanc Explorer 2: https://192.168.99.1:8443")
     if print_fingerprint := fingerprint(Path(VIEWER_CERT)):
         print(f"  Its certificate's SHA-256 fingerprint, to compare with the browser's: {print_fingerprint}")
+    print("QC page: https://192.168.99.1:8444/qc/ (same certificate)")
     return 0
 
 
