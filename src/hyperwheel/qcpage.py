@@ -18,6 +18,7 @@ for GRIP (``qc.file_inbox``). It can't reach the staged files, the upload state 
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import logging
@@ -173,7 +174,8 @@ class QcPage:
             number = next((f.series_number.strip() for f in fs if f.series_number), "")
             description = next((f.series_description for f in fs if f.series_description), "")
             out.append(((started, first), {"uid": uid, "number": number, "description": description,
-                                           "label": _NOT_DIAGNOSTIC.sub("", description), "ids": ids}))
+                                           "label": _NOT_DIAGNOSTIC.sub("", description), "ids": ids,
+                                           "time": started[11:16] if len(started) >= 16 else ""}))
         return [s for _, s in sorted(out, key=lambda x: x[0])]
 
     def session(self, dataset: str, study_id: object) -> dict:
@@ -187,8 +189,8 @@ class QcPage:
         shown = []
         for s in series:
             slices, window, bits = self._slices(orthanc, s["ids"])
-            shown.append({"uid": s["uid"], "number": s["number"], "label": s["label"], "slices": slices,
-                          "window": window, "bits": bits})
+            shown.append({"uid": s["uid"], "number": s["number"], "label": s["label"], "time": s["time"],
+                          "slices": slices, "window": window, "bits": bits})
         return {"id": study.id, "when": _when(study.study_date, study.study_time), "patient_id": patient_id,
                 "days_left": qc.days_left(until, self.clock()), "series": shown, "reviews": reviews}
     @staticmethod
@@ -273,7 +275,8 @@ class QcPage:
             except OSError as e:
                 log.error("QC page: a form for %s couldn't be saved in the inbox (%s)", dataset, e)
                 raise Refused(503, NOT_SAVED) from None
-            return {"reviews": self._reviews(store, {study.study_uid: study.id}).get(study.study_uid, [])}
+            return {"reviews": self._reviews(store, {study.study_uid: study.id}).get(study.study_uid, []),
+                    "sent_at": time.strftime("%H:%M", time.localtime(self.clock()))}
 
     # ---- the requests ----------------------------------------------------------------------------------------
 
@@ -323,7 +326,9 @@ class QcPage:
         try:
             if path == ROOT + "/" and h.command == "GET":
                 h._drain()
-                page = APP_PAGE.replace("{dataset}", html.escape(self.label(dataset)))
+                # Which sign-in this is (not the cookie itself): the page forgets a reviewer's name with it.
+                signin = hashlib.sha256((h.cookie(COOKIE) or "").encode()).hexdigest()[:16]
+                page = APP_PAGE.replace("{dataset}", html.escape(self.label(dataset))).replace("{signin}", signin)
                 return h._send(200, page.encode(), "text/html; charset=utf-8", {"Content-Security-Policy": CSP})
             if path == ROOT + "/app.js" and h.command == "GET":
                 h._drain()
@@ -604,6 +609,7 @@ APP_PAGE = """<!doctype html>
                    outline-offset:-2px; }
   .series .thumb img { width:100%; height:100%; object-fit:contain; display:block; }
   .series .name { font-size:12px; margin-top:5px; line-height:1.25; overflow-wrap:anywhere; }
+  .series .name b { display:block; }
   .series .n { color:var(--sub); font-size:11px; }
   .series.on .thumb { outline-color:var(--blue); }
   .series.on .name { color:var(--blue); }
@@ -680,19 +686,25 @@ APP_PAGE = """<!doctype html>
   .send { border:0; background:var(--blue); color:#fff; padding:10px 18px; border-radius:10px; font-weight:600;
           cursor:pointer; }
   .send:disabled { opacity:.5; }
+  .failed { background:#fdecea; color:var(--bad); border-radius:12px; padding:10px 12px; font-size:13px;
+            font-weight:600; margin-bottom:16px; }
+  .lab .compare { border:0; background:none; color:var(--blue); font-size:12px; cursor:pointer; padding:0 0 0 8px; }
 
   /* An iPad held upright, and narrow windows: the series as a strip, then the viewer, then the form. */
   @media (max-width: 1000px), (orientation: portrait) and (max-width: 1100px) {
-    #main.session { grid-template-columns:minmax(0,1fr); grid-template-rows:auto 52vh minmax(0,1fr); }
+    #main.session { grid-template-columns:minmax(0,1fr); grid-template-rows:auto 44vh minmax(0,1fr); }
     .rail { display:flex; align-items:flex-start; gap:8px; overflow-x:auto; overflow-y:hidden; border-right:0;
             border-bottom:1px solid var(--line); padding:8px 12px; }
     .rail h2 { display:none; }
-    .series { width:96px; flex:none; } .series + .series { margin-top:0; }
+    .series { width:76px; flex:none; padding:4px; } .series + .series { margin-top:0; }
+    .series .name { font-size:11px; }
+    .series .name b { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+    .tools { padding:8px; }
     .form { border-left:0; border-top:1px solid var(--line); }
   }
 </style>
 </head>
-<body>
+<body data-signin="{signin}">
 <header>
   <button id="back" class="link" hidden>&lsaquo; Sessions</button>
   <span class="title">{dataset}</span>
@@ -724,14 +736,21 @@ const meta = document.getElementById('meta');
 const days = document.getElementById('days');
 let form = null;
 const daysLeft = n => n + (n === 1 ? ' day' : ' days') + ' left for QC';
-const remembered = () => { try { return localStorage.getItem('qc-reviewer') || ''; } catch (e) { return ''; } };
-const remember = name => { try { localStorage.setItem('qc-reviewer', name); } catch (e) { /* private browsing */ } };
+// The reviewer's name is kept on this device for this sign-in only: the next reviewer on a shared iPad types theirs.
+const signin = document.body.dataset.signin;
+const remembered = () => {
+  try { const r = JSON.parse(localStorage.getItem('qc-reviewer') || '{}'); return r.signin === signin ? r.name || '' : ''; }
+  catch (e) { return ''; }
+};
+const remember = name => { try { localStorage.setItem('qc-reviewer', JSON.stringify({signin, name})); } catch (e) { /* private browsing */ } };
+const forget = () => { try { localStorage.removeItem('qc-reviewer'); } catch (e) { /* private browsing */ } };
+document.querySelector('header form').addEventListener('submit', forget);
 
 async function api(path, options) {
   let r;
   try { r = await fetch('/qc/api/' + path, Object.assign({credentials: 'same-origin'}, options || {})); }
   catch (e) { throw new Error("The Pi didn't answer. Anything you typed is still here. Try again in a minute."); }
-  if (r.status === 401) { location.href = '/qc/sign-in'; throw new Error('Sign in again.'); }
+  if (r.status === 401) { forget(); location.href = '/qc/sign-in'; throw new Error('Sign in again.'); }
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.message || ('The Pi answered ' + r.status));
   return body;
@@ -760,6 +779,8 @@ async function showSessions() {
     $('p', {class: 'muted', style: 'margin-top:0'}, 'Sessions of the last 30 days. Pick one to review it.'), list));
 }
 
+const seriesName = s => (s.number ? 'Series ' + s.number + ' · ' : '') + (s.label || 'Series') + (s.time ? ' · ' + s.time : '');
+
 // ---- one viewport ----
 class View {
   constructor(session, onActive) {
@@ -782,7 +803,7 @@ class View {
     this.window = Object.assign({}, this.series.window); this.base = Object.assign({}, this.series.window);
     this.zoom = 1; this.panX = 0; this.panY = 0;
     this.slider.max = Math.max(0, this.series.slices.length - 1);
-    this.title.textContent = (this.series.number ? 'Series ' + this.series.number + ' · ' : '') + this.series.label;
+    this.title.textContent = seriesName(this.series);
     this.clear(); this.go(Math.floor(this.series.slices.length / 2)); this.preload();
     this.onActive(this);
   }
@@ -929,7 +950,7 @@ function hints(c) {
     withHint.map(v => $('div', {}, $('b', {}, v.label + ': '), line(v)))));
 }
 
-function buildForm(session, views, show, sent) {
+function buildForm(session, views, viewer, sent) {
   const answers = {};
   const rows = new Map(), cards = [];
   const reviewer = $('input', {type: 'text', id: 'reviewer', class: 't', maxlength: 80, autocomplete: 'name'});
@@ -937,6 +958,8 @@ function buildForm(session, views, show, sent) {
   const nameRow = $('div', {class: 'q'}, $('label', {class: 'f', for: 'reviewer'}, 'Your name ', $('span', {class: 'req'}, '*')), reviewer);
   const target = $('div', {class: 'target'});
   const scroll = $('div', {class: 'scroll'});
+  const failed = $('div', {class: 'failed', role: 'alert', hidden: true});
+  scroll.append(failed);
   if (sent) scroll.append($('div', {class: 'sent'}, '✓ ', $('b', {}, 'Sent by ' + sent.name + ' at ' + sent.at + '.'),
                                     ' It goes to GRIP with this session. You can send another.'));
   if (session.reviews.length) scroll.append($('div', {class: 'already'}, 'QC sent for this session:',
@@ -986,15 +1009,18 @@ function buildForm(session, views, show, sent) {
       let next = 0;
       const head = $('div', {class: 'head'}, $('h3', {}, heading),
         matches.length ? $('button', {type: 'button', class: 'show', onclick: () => {
-          const i = matches[next % matches.length]; next++; show(i); }}, 'Show in viewer') : null);
+          const i = matches[next % matches.length]; next++; viewer.show(i); }}, 'Show in viewer') : null);
       card = {seq, matches, el: $('div', {class: 'seq'}, head)};
       bySeq.set(seq.join('_').toLowerCase(), card); cards.push(card); scroll.append(card.el);
     }
     let row;
     if (!c.type) row = $('div', {class: 'note'}, c.label || '');
     else {
-      const text = card ? (c.label || c.key).replace(nameIn(card.seq), '') : (c.label || c.key);
-      row = $('div', {class: 'q'}, $('div', {class: 'lab'}, text, c.required ? $('span', {class: 'req'}, ' *') : null), input(c));
+      // A "Which ... series is better quality?" question: both runs of the sequence, first on the left.
+      const compare = card && card.matches.length > 1 && c.type === 'radio' && /^\s*which\b.*\bseries\b/i.test(c.label || '')
+        ? $('button', {type: 'button', class: 'compare', onclick: () => viewer.compare(card.matches[0], card.matches[1])}, 'Compare side by side')
+        : null;
+      row = $('div', {class: 'q'}, $('div', {class: 'lab'}, c.label || c.key, c.required ? $('span', {class: 'req'}, ' *') : null, compare), input(c));
     }
     rows.set(c.key, row);
     (card ? card.el : scroll).append(row);
@@ -1006,10 +1032,10 @@ function buildForm(session, views, show, sent) {
     for (const [k, row] of rows) row.hidden = !keys.has(k);
     for (const card of cards) card.el.hidden = ![...card.el.children].some(x => x.classList.contains('q') && !x.hidden);
     const needed = shown.filter(c => c.type && c.required);
-    const done = needed.filter(answered).length;
+    const done = needed.filter(answered).length + (reviewer.value.trim() ? 1 : 0), total = needed.length + 1;
     prog.className = 'prog';
-    progress.textContent = done + ' of ' + needed.length + ' answered';
-    fill.style.width = needed.length ? (100 * done / needed.length) + '%' : '100%';
+    progress.textContent = done + ' of ' + total + ' answered';
+    fill.style.width = (100 * done / total) + '%';
     for (const c of needed) if (answered(c)) unmark(rows.get(c.key));
     if (reviewer.value.trim()) unmark(nameRow);
   }
@@ -1019,7 +1045,7 @@ function buildForm(session, views, show, sent) {
     row.append($('div', {class: 'ask'}, row === nameRow ? 'Please type your name.' : 'Please answer this one.'));
   }
   function unmark(row) { if (row.classList.contains('missing')) { row.classList.remove('missing'); row.querySelector('.ask')?.remove(); } }
-  reviewer.addEventListener('input', () => { if (reviewer.value.trim()) unmark(nameRow); });
+  reviewer.addEventListener('input', refresh);
 
   function seriesTarget() {
     if (form.level !== 'series') return null;
@@ -1032,6 +1058,7 @@ function buildForm(session, views, show, sent) {
     seriesTarget();
   }
   send.addEventListener('click', async () => {
+    failed.hidden = true;
     const shown = new Set(visible(answers).map(c => c.key));
     const out = {};
     for (const k of shown) if (answers[k] !== undefined) out[k] = answers[k];
@@ -1052,13 +1079,13 @@ function buildForm(session, views, show, sent) {
         body: JSON.stringify({session: session.id, series: seriesTarget(), reviewer: name, answers: out})});
       remember(name);
       session.reviews = r.reviews;
-      const at = new Date().toTimeString().slice(0, 5);
-      const fresh = buildForm(session, views, show, {name, at});
+      const fresh = buildForm(session, views, viewer, {name, at: r.sent_at});
       el.replaceWith(fresh.el); current = fresh;
       fresh.shownSeries(views.map(v => v.index));
     } catch (err) {
-      prog.className = 'prog bad'; progress.textContent = err.message;
-      send.disabled = false;
+      failed.textContent = err.message + (/still here/.test(err.message) ? '' : ' Your answers are still here.');
+      failed.hidden = false; scroll.scrollTop = 0;
+      refresh(); send.disabled = false;
     }
   });
   refresh();
@@ -1082,13 +1109,24 @@ async function openSession(id) {
     const middle = s.slices[Math.floor(s.slices.length / 2)];
     const b = $('button', {type: 'button', class: 'series', onclick: () => (active || views[0]).pick(i)},
       $('div', {class: 'thumb'}, middle ? $('img', {src: frameUrl(middle, s.window), alt: '', loading: 'lazy'}) : null),
-      $('div', {class: 'name'}, s.number ? $('span', {class: 'n'}, s.number + ' ') : null, $('b', {}, s.label || 'Series'),
-        $('br'), $('span', {class: 'n'}, s.slices.length + (s.slices.length === 1 ? ' slice' : ' slices'))));
+      $('div', {class: 'name'}, $('b', {}, s.number ? $('span', {class: 'n'}, s.number + ' ') : null, s.label || 'Series'),
+        $('span', {class: 'n'}, s.slices.length + (s.slices.length === 1 ? ' slice' : ' slices'))));
     rail.append(b);
     return b;
   });
+  // The runs of each sequence on the form (first, repeat): two runs side by side are labelled First and Repeat.
+  const seqs = new Map();
+  for (const c of form.components) { const q = c.type && sequenceOf(c.key); if (q) seqs.set(q.join('_').toLowerCase(), q); }
+  const runs = [...seqs.values()].map(q => seriesFor(q, session.series)).filter(m => m.length > 1);
   const shown = () => {
     thumbs.forEach((b, i) => b.classList.toggle('on', !!active && active.index === i));
+    for (const v of views) {
+      if (!v.series) continue;
+      const other = views.find(x => x !== v && x.series && x.index !== v.index);
+      const of = other && runs.find(m => m.includes(v.index) && m.includes(other.index));
+      const n = of ? of.indexOf(v.index) : -1;
+      v.title.textContent = (n < 0 ? '' : n === 0 ? 'First · ' : n === 1 ? 'Repeat · ' : 'Repeat ' + n + ' · ') + seriesName(v.series);
+    }
     if (current) current.shownSeries(views.map(v => v.index));
   };
   const setActive = v => { active = activeView = v; views.forEach(x => x.el.classList.toggle('active', x === v)); shown(); };
@@ -1103,8 +1141,7 @@ async function openSession(id) {
       autoButton.hidden = k !== 'contrast'; }}, label));
   const compare = $('button', {type: 'button', class: 'pill', onclick: () => {
     if (views.length === 1) {
-      const v = new View(session, setActive); views.push(v); box.append(v.el); box.classList.add('two');
-      v.pick(Math.min(views[0].index + 1, session.series.length - 1)); compare.classList.add('on');
+      two(); views[1].pick(Math.min(views[0].index + 1, session.series.length - 1));
     } else {
       const v = views.pop(); v.clear(); v.el.remove(); box.classList.remove('two'); compare.classList.remove('on'); setActive(views[0]);
     }
@@ -1116,15 +1153,21 @@ async function openSession(id) {
     session.series.length > 1 ? [$('span', {class: 'gap'}), compare] : null);
   const viewer = $('section', {class: 'viewer', 'aria-label': 'Viewer'},
     session.series.length ? [tools, box] : $('div', {class: 'nothing'}, 'No images of this session are kept on the Pi any more.'));
-  const showIn = i => (active || views[0]).pick(i);
-  current = buildForm(session, views, showIn, null);
+  const two = () => {
+    if (views.length === 2) return;
+    const v = new View(session, setActive); views.push(v); box.append(v.el); box.classList.add('two'); compare.classList.add('on');
+  };
+  const show = i => (active || views[0]).pick(i);
+  const sideBySide = (first, repeat) => { two(); views[0].pick(first); views[1].pick(repeat); };
+  current = buildForm(session, views, {show, compare: sideBySide}, null);
   main.className = 'session';
   main.replaceChildren(rail, viewer, current.el);
   if (session.series.length) views[0].pick(0);
 }
 
 document.addEventListener('keydown', e => {
-  if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+  const focus = document.activeElement;
+  if (['INPUT', 'TEXTAREA'].includes(focus.tagName) || focus.closest('.form')) return;  // keys in the form stay there
   const view = activeView;
   if (!view || !view.el.isConnected || !view.series) return;
   if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { view.go(view.slice - 1); e.preventDefault(); }
