@@ -11,7 +11,7 @@ from hyperwheel.installer import UNITS
 def test_the_pi_itself_is_reached_only_on_what_people_use():
     text = firewall.rules(routing=True)
     assert "type filter hook input priority filter; policy drop;" in text
-    assert 'iifname "wlan0" ip saddr 192.168.99.0/24 tcp dport { 22, 5000, 8443 } accept' in text
+    assert 'iifname "wlan0" ip saddr 192.168.99.0/24 tcp dport { 22, 5000, 8443, 8444 } accept' in text
     assert 'iifname "eth0" ip saddr 10.42.0.0/24 tcp dport 22 accept' in text
     assert 'iifname "eth0" ip saddr 10.42.0.1 tcp dport 4242 accept' in text
     assert "8042" not in text  # Orthanc's REST API: the Pi only

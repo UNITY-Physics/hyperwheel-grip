@@ -201,6 +201,16 @@ _SCHEMA = [
     """
     ALTER TABLE files ADD COLUMN series_number TEXT
     """,
+    # version 5: visual QC. DICOM kept in Orthanc for QC once GRIP has it, and the QC forms sent from the Pi
+    # (each form's JSON goes up as a file of its session, kind 'rrdf', named qc_<form>_<time>.json)
+    """
+    CREATE TABLE qc_copies (orthanc_instance_id TEXT PRIMARY KEY, study_id INTEGER NOT NULL,
+                            series_uid TEXT, until REAL NOT NULL);
+    CREATE INDEX qc_copies_by_study ON qc_copies(study_id, until);
+    CREATE TABLE qc_reviews (id INTEGER PRIMARY KEY, study_id INTEGER NOT NULL, file_id INTEGER, form TEXT NOT NULL,
+                             series_uid TEXT, reviewer TEXT NOT NULL, submitted_at REAL NOT NULL,
+                             inbox_name TEXT UNIQUE)
+    """,
 ]
 
 
@@ -333,6 +343,12 @@ class Store:
 
     def close(self) -> None:
         self._db.close()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -659,6 +675,56 @@ class Store:
             db.execute("UPDATE studies SET state = 'unrouted', project = NULL, updated_at = ?, "
                        "stable_at = COALESCE(stable_at, ?) WHERE id = ?", (now, now, study.id))
         return paths
+
+    # ---- visual QC ------------------------------------------------------------
+
+    def keep_for_qc(self, orthanc_instance_id: str, study_id: int, series_uid: str | None, until: float) -> None:
+        with self.transaction() as db:
+            db.execute("INSERT INTO qc_copies (orthanc_instance_id, study_id, series_uid, until) VALUES (?, ?, ?, ?) "
+                       "ON CONFLICT(orthanc_instance_id) DO UPDATE SET until = excluded.until",
+                       (orthanc_instance_id, study_id, series_uid, until))
+
+    def qc_copies(self, study_id: int | None = None) -> list[sqlite3.Row]:
+        """Kept copies, the soonest to go first."""
+        if study_id is None:
+            return self._db.execute("SELECT * FROM qc_copies ORDER BY until, rowid").fetchall()
+        return self._db.execute("SELECT * FROM qc_copies WHERE study_id = ? ORDER BY until, rowid",
+                                (study_id,)).fetchall()
+
+    def qc_copy(self, orthanc_instance_id: str) -> sqlite3.Row | None:
+        return self._db.execute("SELECT * FROM qc_copies WHERE orthanc_instance_id = ?",
+                                (orthanc_instance_id,)).fetchone()
+
+    def is_qc_copy(self, orthanc_instance_id: str) -> bool:
+        return self._db.execute("SELECT 1 FROM qc_copies WHERE orthanc_instance_id = ?",
+                                (orthanc_instance_id,)).fetchone() is not None
+
+    def forget_qc_copy(self, orthanc_instance_id: str) -> None:
+        with self.transaction() as db:
+            db.execute("DELETE FROM qc_copies WHERE orthanc_instance_id = ?", (orthanc_instance_id,))
+
+    def add_qc_review(self, study_id: int, file_id: int, form: str, series_uid: str | None, reviewer: str,
+                      submitted_at: float, inbox_name: str | None = None) -> None:
+        with self.transaction() as db:
+            db.execute("INSERT INTO qc_reviews (study_id, file_id, form, series_uid, reviewer, submitted_at, "
+                       "inbox_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (study_id, file_id, form, series_uid, reviewer, submitted_at, inbox_name))
+
+    def qc_filed(self, inbox_name: str) -> bool:
+        return self._db.execute("SELECT 1 FROM qc_reviews WHERE inbox_name = ?", (inbox_name,)).fetchone() is not None
+
+    def qc_reviews(self, *study_ids: int) -> list[sqlite3.Row]:
+        marks = ", ".join("?" * len(study_ids))
+        return self._db.execute(f"SELECT * FROM qc_reviews WHERE study_id IN ({marks}) ORDER BY submitted_at, id",
+                                study_ids).fetchall() if study_ids else []
+
+    def qc_sessions(self, project: str, now: float) -> list[sqlite3.Row]:
+        """A dataset's sessions with images still kept for QC, newest exam first, each with its soonest end."""
+        return self._db.execute(
+            "SELECT s.*, min(q.until) AS qc_until FROM studies s JOIN qc_copies q ON q.study_id = s.id "
+            "WHERE s.project = ? AND q.until > ? GROUP BY s.id "
+            "ORDER BY coalesce(s.study_date, '') DESC, coalesce(s.study_time, '') DESC, s.id DESC",
+            (project, now)).fetchall()
 
     def key_status(self, project: str) -> tuple[str, str | None, float] | None:
         row = self._db.execute("SELECT status, detail, checked_at FROM key_status WHERE project = ?",

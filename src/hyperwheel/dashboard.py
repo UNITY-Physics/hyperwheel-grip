@@ -26,7 +26,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import __version__, connect, hostkeys, reach, speed
+from . import __version__, connect, hostkeys, qc, reach, speed
 from .config import DashboardSettings, Routing, SiteConfig
 from .ids import login_from_operators_name
 from .organiser import ARRIVED, STUCK_S
@@ -261,7 +261,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             # image's login may not be every image's).
             receiving = True
             continue
-        files = store.files(s.id)
+        files = qc.without_qc(store.files(s.id))  # a QC form isn't RRDF, and never keeps the scanner on
         dicom = [f for f in files if f.kind == "dicom"]
         rrdf = [f for f in files if f.kind == "rrdf" and f.state != "seen"]
         folder = f"rrdf_{s.study_date}_{(s.study_time or '')[:6]}"
@@ -300,7 +300,7 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
     # Files that can still upload by themselves. Those of a session held for a check wait for a person, like a
     # refused file (both count as "stuck" above).
     held_ids = {s.id for s in studies if s.state == "held"}
-    pending_files = [f for f in store.files(states=PENDING_FILE_STATES) if f.study_id not in held_ids]
+    pending_files = [f for f in qc.without_qc(store.files(states=PENDING_FILE_STATES)) if f.study_id not in held_ids]
     pending = len(pending_files)
     general = [{"level": f.level, "text": f.detail} for f in store.open_flags() if f.study_id is None]
     if held := update_hold():

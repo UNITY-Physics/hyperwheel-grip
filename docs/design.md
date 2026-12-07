@@ -242,6 +242,49 @@ in plain language; then each project's key status. Studies from logins with no r
 never shown. The page reads the state store read-only and inserts no data
 as HTML.
 
+## Visual QC (dev channel only for now)
+
+For a dataset with QC turned on (`hyperwheel qc setup`), Orthanc keeps each
+DICOM file for 30 days after GRIP has confirmed it (the staged copy goes as
+before). RRDF is never kept. Kept copies go after their 30 days, and first,
+oldest first, whenever free space is under the warning level, so they never
+hold up uploads or new exams. A second send of a session never uploads the
+kept images again.
+
+The QC page is a service of its own (`hyperwheel-qc`), on a user made by
+systemd for it alone, at `https://192.168.99.1:8444/qc/` (port 8444 is open
+to the hotspot only). It reads the state store read-only and the kept images
+through Orthanc, and can write only into the QC inbox
+(`/var/lib/hyperwheel/qc-inbox`). It can't reach the staged files, the upload
+state or the GRIP keys. It starts and runs with QC off and with no QC
+passwords. It shares with Orthanc Explorer 2's sign-in the certificate, the
+system's own password check and one count of wrong passwords (in
+`/run/hyperwheel-signin`), so guessing at both doesn't double the tries.
+
+Reviewers sign in with their dataset's QC password, which says which dataset
+it is (setup refuses a password another dataset already uses). They see only
+that dataset's sessions still in their 30 days, and every session, series and
+image is checked against the signed-in dataset on the Pi. Only rendered PNGs
+reach the browser. The built-in viewer shows the series in exam order, with
+slice scrolling, window and level (and an automatic setting), zoom, pan and
+two series side by side.
+
+The form is a Flywheel viewer form (`studyForm.components`), one per session
+or one per series, kept as a site setting in `/etc/hyperwheel/qc-forms/`.
+Hidden questions are neither required nor sent. A finished form is left in the
+inbox. Hyperwheel's service checks it again, files it with its session as
+`qc_<form>_<YYYYMMDD_HHMMSS>.json`, and queues it for GRIP through the
+raw-file upload, like the session's RRDF (retries, key checks, flags). A form
+that can't be filed is set aside and flagged, never uploaded. A QC form never
+counts as RRDF and never changes the session's state or the "safe to switch
+off" badge. `tools/qc/qc_to_csv.py` turns these files, downloaded from GRIP,
+into the long CSV that Flywheel's form exporter wrote, for the UNITY form
+parser.
+
+After a rollback to a release without visual QC, images kept for QC stay in
+Orthanc until they're deleted by hand. The QC page keeps running until the Pi
+next restarts, and from then on its service doesn't start.
+
 ## Keys
 
 One key (client ID + secret) per dataset, stored root-only and read by the

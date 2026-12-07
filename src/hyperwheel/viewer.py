@@ -30,12 +30,14 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.util
+import fcntl
 import hashlib
 import hmac
 import html
 import http.client
 import json
 import logging
+import os
 import re
 import secrets
 import ssl
@@ -43,6 +45,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,6 +76,8 @@ MAX_UPLOAD_BYTES = 500 * 1024 ** 2
 UPLOAD = "/instances"
 FIRST_WAIT_S, LONGEST_WAIT_S = 1.0, 30.0
 CHECK_QUEUE_S = 5.0
+# Wrong passwords, counted once for this sign-in and the QC page's (hyperwheel-signin group, made by the installer).
+SHARED_FAILURES = Path("/run/hyperwheel-signin/failures.json")
 
 # OE2's searches. Each is a read. Apart from these and OE2's upload, anything that isn't a GET or a HEAD changes
 # or deletes something, so it's refused.
@@ -142,51 +147,113 @@ def _nobody() -> str:
     return _NOBODY
 
 
+class Failures:
+    """Wrong passwords per address: (how many in a row, when the next try may come). Kept in memory."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._data: dict[str, tuple[int, float]] = {}
+
+    @contextmanager
+    def edit(self):
+        with self._lock:
+            yield self._data
+
+
+class SharedFailures(Failures):
+    """The same, in a file both sign-ins use (Orthanc Explorer 2's and the QC page's), so guessing at both doesn't
+    double the tries. In /run: forgotten at each start of the Pi. If the file can't be used, each sign-in counts on
+    its own (never a refused sign-in because of it)."""
+
+    def __init__(self, path: Path):
+        super().__init__()
+        self.path = path
+        self._warned = False
+
+    @contextmanager
+    def edit(self):
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o660)
+        except OSError as e:
+            if not self._warned:
+                log.warning("Sign-in: the shared count of wrong passwords can't be used (%s). Counted here only.",
+                            e.strerror)
+                self._warned = True
+            with super().edit() as data:
+                yield data
+            return
+        try:
+            os.fchmod(fd, 0o660)  # the services' umask takes the group's write away, and both must write
+        except OSError:
+            pass  # made by the other sign-in, which has set it already
+        with self._lock, os.fdopen(fd, "r+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                raw = json.loads(f.read() or "{}")
+                data = {k: (int(v[0]), float(v[1])) for k, v in raw.items()}
+            except (ValueError, TypeError, IndexError, AttributeError):
+                data = {}
+            before = dict(data)
+            yield data
+            if data != before:
+                f.seek(0)
+                f.truncate()
+                f.write(json.dumps(data))
+                f.flush()
+
+
 @dataclass
 class Gate:
     """Who may sign in, and how fast wrong passwords may be tried."""
     hashes: SystemHashes = field(default_factory=SystemHashes)
-    clock: Callable[[], float] = time.monotonic
+    clock: Callable[[], float] = time.monotonic  # the same for every process on the Pi
     one_at_a_time: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(1))
-    failures: dict[str, tuple[int, float]] = field(default_factory=dict)
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    failures: Failures = field(default_factory=Failures)
 
     def wait_left(self, address: str) -> float:
-        with self.lock:
-            count, not_before = self.failures.get(address, (0, 0.0))
+        with self.failures.edit() as data:
+            count, not_before = data.get(address, (0, 0.0))
         return max(0.0, not_before - self.clock()) if count else 0.0
 
     def check(self, address: str, account: str, password: str) -> tuple[str, float]:
         """Returns ("ok" | "wrong" | "wait" | "busy", seconds to wait before the next try)."""
+        def verify() -> str | None:
+            hashed = self.hashes.hash_of(account) if account in ACCOUNTS else None
+            ok = self.hashes.matches(password[:MAX_PASSWORD], hashed or _nobody()) and hashed is not None
+            return account if ok else None
+        who = account if account in ACCOUNTS else "an account that isn't one of this Pi's"
+        result, wait, _ = self.attempt(address, verify, who)
+        return result, wait
+
+    def attempt(self, address: str, verify: Callable[[], str | None],
+                who: str) -> tuple[str, float, str | None]:
+        """One try: ``verify`` returns who signed in, or None. Returns (result, seconds to wait, who)."""
         left = self.wait_left(address)
         if left > 0:
-            return "wait", left
+            return "wait", left, None
         if not self.one_at_a_time.acquire(timeout=CHECK_QUEUE_S):
-            return "busy", 0.0
+            return "busy", 0.0, None
         try:
             # Again, now it's this one's turn: tries sent together all passed the check above while
             # they queued, and only the one ahead has recorded its failure since.
             left = self.wait_left(address)
             if left > 0:
-                return "wait", left
-            hashed = self.hashes.hash_of(account) if account in ACCOUNTS else None
-            password = password[:MAX_PASSWORD]
-            ok = self.hashes.matches(password, hashed or _nobody()) and hashed is not None
-            with self.lock:
-                if ok:
-                    self.failures.pop(address, None)
-                    return "ok", 0.0
-                count = self.failures.get(address, (0, 0.0))[0] + 1
+                return "wait", left, None
+            found = verify()
+            with self.failures.edit() as data:
+                if found is not None:
+                    data.pop(address, None)
+                    return "ok", 0.0, found
+                count = data.get(address, (0, 0.0))[0] + 1
                 wait = min(FIRST_WAIT_S * 2 ** (count - 1), LONGEST_WAIT_S)
-                self.failures[address] = (count, self.clock() + wait)
-                if len(self.failures) > 1024:  # forget the oldest
-                    for old in sorted(self.failures, key=lambda a: self.failures[a][1])[:512]:
-                        del self.failures[old]
+                data[address] = (count, self.clock() + wait)
+                if len(data) > 1024:  # forget the oldest
+                    for old in sorted(data, key=lambda a: data[a][1])[:512]:
+                        del data[old]
         finally:
             self.one_at_a_time.release()
-        who = account if account in ACCOUNTS else "an account that isn't one of this Pi's"
-        log.warning("Viewer: a wrong password for %s from %s (%d in a row).", who, address, count)
-        return "wrong", wait
+        log.warning("Sign-in: a wrong password for %s from %s (%d in a row).", who, address, count)
+        return "wrong", wait, None
 
 
 @dataclass
@@ -224,6 +291,48 @@ class Sessions:
 
 
 # ---- the requests ----------------------------------------------------------------------------------------
+
+
+class BaseHandler(BaseHTTPRequestHandler):
+    """What every page of the viewer service and the QC page's service does with a request."""
+    protocol_version = "HTTP/1.1"
+    server_version = "Hyperwheel"
+    sys_version = ""
+    timeout = 120  # a connection left open by a device that went away is closed, not kept for good
+
+    def log_message(self, *args):
+        pass
+
+    def cookie(self, name: str) -> str | None:
+        for part in self.headers.get("Cookie", "").split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == name:
+                return value
+        return None
+
+    def _send(self, status: int, body: bytes, ctype: str = "text/plain; charset=utf-8",
+              extra: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _drain(self, limit: int = MAX_POST_BODY) -> bytes:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if not 0 <= length <= limit:
+            self.close_connection = True
+            return b""
+        return self.rfile.read(length) if length else b""
 
 
 def allowed(method: str, path: str) -> bool:
@@ -268,37 +377,9 @@ class Viewer:
     def handler(self) -> type[BaseHTTPRequestHandler]:
         viewer = self
 
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-            server_version = "Hyperwheel"
-            sys_version = ""
-            timeout = 120  # a connection left open by a device that went away is closed, not kept for good
-
-            def log_message(self, *args):
-                pass
-
-            # -- helpers --
-
+        class Handler(BaseHandler):
             def _token(self) -> str | None:
-                for part in self.headers.get("Cookie", "").split(";"):
-                    name, _, value = part.strip().partition("=")
-                    if name == COOKIE:
-                        return value
-                return None
-
-            def _send(self, status: int, body: bytes, ctype: str = "text/plain; charset=utf-8",
-                      extra: dict[str, str] | None = None) -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", ctype)
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("X-Frame-Options", "DENY")
-                for name, value in (extra or {}).items():
-                    self.send_header(name, value)
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(body)
+                return self.cookie(COOKIE)
 
             def _page(self, status: int, message: str = "", target: str = "/ui/app/") -> None:
                 body = SIGN_IN_PAGE.replace("{message}", html.escape(message)).replace(
@@ -306,16 +387,6 @@ class Viewer:
                 self._send(status, body.encode(), "text/html; charset=utf-8",
                            {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
                                                        "form-action 'self'; frame-ancestors 'none'"})
-
-            def _drain(self) -> bytes:
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    length = -1
-                if not 0 <= length <= MAX_POST_BODY:
-                    self.close_connection = True
-                    return b""
-                return self.rfile.read(length) if length else b""
 
             # -- routes --
 
@@ -479,7 +550,7 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def make_server(viewer: Viewer, address: str, port: int, context: ssl.SSLContext | None) -> Server:
+def make_server(viewer, address: str, port: int, context: ssl.SSLContext | None) -> Server:
     """``context`` None is plain HTTP: only for 127.0.0.1 (``listeners``) and tests."""
     server = Server((address, port), viewer.handler())
     if context is not None:
@@ -521,7 +592,7 @@ def main(args: list[str]) -> int:
     key = Path(credentials) / "viewer-key" if credentials else Path(VIEWER_KEY)
     try:
         context = tls_context(Path(VIEWER_CERT), key)
-        viewer = Viewer()
+        viewer = Viewer(gate=Gate(failures=SharedFailures(SHARED_FAILURES)))
         viewer.authorization()
     except (OSError, ssl.SSLError, KeyProblem, KeyError, ValueError) as e:
         log.error("Viewer: can't start (%s).", e)
