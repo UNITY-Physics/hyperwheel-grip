@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import grp
 import json
 import os
 import pwd
@@ -88,6 +89,13 @@ Cmnd_Alias HYPERWHEEL_KEYS = /usr/local/bin/hyperwheel datasets add, /usr/local/
 
 
 SUDO_RULE = sudo_rule()
+
+# The two sign-ins' group (see viewer.SharedFailures), and its folder in /run, made at each start of the Pi.
+SIGNIN_GROUP = "hyperwheel-signin"
+TMPFILES = "/etc/tmpfiles.d/hyperwheel.conf"
+TMPFILES_TEXT = f"""# Written by Hyperwheel (each release). The sign-ins' shared count of wrong passwords.
+d /run/hyperwheel-signin 2770 root {SIGNIN_GROUP} -
+"""
 
 
 def is_set_up(etc: Path) -> bool:
@@ -145,6 +153,7 @@ class Installer:
     image: bool = False
     run: Callable[..., str] = run_command
     getpwnam: Callable[[str], pwd.struct_passwd] = pwd.getpwnam
+    getgrnam: Callable[[str], grp.struct_group] = grp.getgrnam
     chown: Callable[[Path, str, str], None] = None  # type: ignore[assignment]
     say: Callable[[str], None] = print
     python: str = "/usr/bin/python3"
@@ -163,6 +172,7 @@ class Installer:
         self.say(f"Release {manifest.version} ({manifest.channel}), signed by {signer}: checked.")
         self._grip_to_add()  # stops here, before anything changes, if GRIP's address can't be kept
         self.service_account()
+        self.signin_group()
         self.debs()
         target = self.copy_release(manifest)
         self.venv(target, manifest)
@@ -190,6 +200,15 @@ class Installer:
                                f"(UID {entry.pw_uid}, shell {entry.pw_shell}). It won't be taken over. "
                                "Use --service-user with another name on this Pi.")
         self.say(f"Service account {self.service_user}: already there.")
+
+    def signin_group(self) -> None:
+        """The group of the two sign-ins (Orthanc Explorer 2's and the QC page's), which share one count of wrong
+        passwords in /run/hyperwheel-signin."""
+        try:
+            self.getgrnam(SIGNIN_GROUP)
+        except KeyError:
+            self.run(["groupadd", "--system", SIGNIN_GROUP])
+            self.say(f"Group {SIGNIN_GROUP}: created (the sign-ins' shared count of wrong passwords).")
 
     # ---- 3. Orthanc and its libraries ---------------------------------------------------
 
@@ -261,8 +280,12 @@ class Installer:
             path = self.layout.units / name
             path.parent.mkdir(parents=True, exist_ok=True)
             write_durably(path, text.replace("@USER@", self.service_user))
+        tmpfiles = self.layout.p(TMPFILES)
+        tmpfiles.parent.mkdir(parents=True, exist_ok=True)
+        write_durably(tmpfiles, TMPFILES_TEXT)
         self.say("Systemd units: written (hyperwheel, hyperwheel-dashboard, hyperwheel-connect, hyperwheel-viewer, "
-                 "hyperwheel-firewall, hyperwheel-update with its check script and timer, Orthanc's settings drop-in).")
+                 "hyperwheel-qc, hyperwheel-firewall, hyperwheel-update with its check script and timer, Orthanc's settings "
+                 "drop-in).")
         # The hyperwheel command (status, doctor, update ...), always the current release's.
         command = self.layout.p("/usr/local/bin/hyperwheel")
         command.parent.mkdir(parents=True, exist_ok=True)
@@ -296,12 +319,14 @@ class Installer:
         inbox = connect / "inbox"
         if inbox.is_dir() and not inbox.is_symlink():
             shutil.rmtree(inbox)
-        # Visual QC: the forms (site settings, added by the admin) and the QC passwords' hashes, which the viewer
-        # service loads at start, so the file must be there (empty until 'hyperwheel qc setup').
+        # Visual QC: the forms (site settings, added by the admin), and the inbox where the QC page leaves finished
+        # forms for Hyperwheel to file. The QC page writes there through the service account's group (setgid, so
+        # its files belong to that group), and can write nowhere else.
         (self.layout.etc / "qc-forms").mkdir(exist_ok=True)
-        qc_passwords = self.layout.etc / "qc-passwords.json"
-        if not qc_passwords.exists():
-            write_durably(qc_passwords, "{}\n", 0o600)
+        qc_inbox = self.layout.var / "qc-inbox"
+        qc_inbox.mkdir(exist_ok=True)
+        qc_inbox.chmod(0o2770)
+        self.chown(qc_inbox, self.service_user, self.service_user)
         self.layout.orthanc_conf.mkdir(exist_ok=True)
         self.layout.orthanc_conf.chmod(0o750)
         self.chown(self.layout.orthanc_conf, "root", ORTHANC_USER)
@@ -481,7 +506,7 @@ class Installer:
             self.ssh_settings()
             self.run(["systemctl", "enable", "hyperwheel-firstboot.service", "hyperwheel-update.timer",
                       "hyperwheel-connect.service", "hyperwheel-dashboard.service", "hyperwheel-viewer.service",
-                      "hyperwheel-firewall.service"])
+                      "hyperwheel-qc.service", "hyperwheel-firewall.service"])
             self.say("In the image: first boot, update checks, Connect's sign-in, the Upload Monitor, Orthanc "
                      "Explorer 2 and the firewall are on, and nothing was started.")
             return
@@ -493,12 +518,13 @@ class Installer:
         self.ssh_settings()
         self.run(["systemctl", "restart", "orthanc"])
         self.say("Orthanc: restarted with the release's settings.")
+        self.run(["systemd-tmpfiles", "--create", TMPFILES])  # at boot too, but needed now for the sign-ins
         if self.start:
             self.run(["systemctl", "enable", "hyperwheel-update.timer", "hyperwheel-connect.service",
-                      "hyperwheel-viewer.service"])
+                      "hyperwheel-viewer.service", "hyperwheel-qc.service"])
             # A restart, so services already running take this release's code.
             self.run(["systemctl", "restart", "hyperwheel-update.timer", "hyperwheel-connect.service",
-                      "hyperwheel-viewer.service"])
+                      "hyperwheel-viewer.service", "hyperwheel-qc.service"])
             self.say("Update checks: on (every 6 hours). Connect's state: watched. Orthanc Explorer 2: at "
                      "https://192.168.99.1:8443")
         if self.start and not configured:
@@ -820,29 +846,56 @@ ExecStop=/usr/sbin/nft delete table inet hyperwheel
 [Install]
 WantedBy=sysinit.target
 """,
-    # The service account, in the shadow group so it can check passwords. It also serves the QC page, so it reads
-    # the state store and writes QC forms to the staging area. It gets Orthanc's login, the certificate's key and
-    # the QC passwords' hashes only from systemd, and never the GRIP keys.
+    # A user made by systemd for this service alone, in the shadow group so it can check passwords. It can't
+    # read the staged files, and gets Orthanc's login and the certificate's key only from systemd.
     "hyperwheel-viewer.service": """[Unit]
-Description=Hyperwheel: Orthanc Explorer 2 and the QC page over HTTPS
+Description=Hyperwheel: Orthanc Explorer 2 over HTTPS, signed in with the Pi's own accounts
 After=network.target orthanc.service hyperwheel-firstboot.service
 
 [Service]
-User=@USER@
-Group=@USER@
-SupplementaryGroups=shadow
+DynamicUser=yes
+SupplementaryGroups=shadow hyperwheel-signin
 ExecStart=/opt/hyperwheel/current/venv/bin/hyperwheel viewer
 LoadCredential=orthanc:/etc/hyperwheel/orthanc.json
 LoadCredential=viewer-key:/etc/hyperwheel/viewer/key.pem
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=-/run/hyperwheel-signin
+InaccessiblePaths=-/var/lib/hyperwheel -/etc/hyperwheel/keys
+
+[Install]
+WantedBy=multi-user.target
+""",
+    # The QC page: a user made by systemd for this service alone. It reads the state store (read-only, through the
+    # service account's group) and the kept images through Orthanc, and writes only finished forms, into the QC
+    # inbox. Never the staged files or the GRIP keys. The empty set of passwords is used when there's no file.
+    # ExecCondition: after a rollback to a release without the QC page, the unit just doesn't start.
+    "hyperwheel-qc.service": """[Unit]
+Description=Hyperwheel: the QC page over HTTPS
+After=network.target orthanc.service hyperwheel-firstboot.service
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=@USER@ hyperwheel-signin
+ExecCondition=/opt/hyperwheel/current/venv/bin/hyperwheel qc-page --available
+ExecStart=/opt/hyperwheel/current/venv/bin/hyperwheel qc-page
+LoadCredential=orthanc:/etc/hyperwheel/orthanc.json
+LoadCredential=viewer-key:/etc/hyperwheel/viewer/key.pem
+SetCredential=qc-passwords:{}
 LoadCredential=qc-passwords:/etc/hyperwheel/qc-passwords.json
 Restart=always
 RestartSec=10
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/hyperwheel
 ProtectHome=yes
 PrivateTmp=yes
-InaccessiblePaths=-/etc/hyperwheel/keys
+ReadOnlyPaths=/var/lib/hyperwheel
+ReadWritePaths=/var/lib/hyperwheel/qc-inbox -/run/hyperwheel-signin
+InaccessiblePaths=-/var/lib/hyperwheel/stagingArea -/etc/hyperwheel/keys
 
 [Install]
 WantedBy=multi-user.target

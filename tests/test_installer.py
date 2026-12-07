@@ -110,7 +110,9 @@ def pi(tmp_path):
 
 def installer(release, signers, pi, said=None, **kw):
     root, fake = pi
-    return Installer(release, signers, Layout(root), run=fake.run, getpwnam=fake.getpwnam,
+    def no_group(name):
+        raise KeyError(name)
+    return Installer(release, signers, Layout(root), run=fake.run, getpwnam=fake.getpwnam, getgrnam=no_group,
                      chown=lambda path, user, group: None, say=(said.append if said is not None else lambda s: None),
                      **kw)
 
@@ -199,10 +201,17 @@ def test_update_checks_are_switched_on_and_the_release_signers_kept_for_the_upda
     script = (units / "hyperwheel-update-check.sh").read_text()
     assert "--service-user hyperwheel" in script and "@USER@" not in script
     assert "OnUnitInactiveSec=6h" in (units / "hyperwheel-update.timer").read_text()
-    services = ["hyperwheel-update.timer", "hyperwheel-connect.service", "hyperwheel-viewer.service"]
+    services = ["hyperwheel-update.timer", "hyperwheel-connect.service", "hyperwheel-viewer.service",
+                "hyperwheel-qc.service"]
     assert ["systemctl", "enable", *services] in fake.commands
     assert ["systemctl", "restart", *services] in fake.commands  # running ones take the new code
     assert os.readlink(root / "usr/local/bin/hyperwheel") == "/opt/hyperwheel/current/venv/bin/hyperwheel"
+    # visual QC: the sign-ins' group and folder, and the inbox only the QC page's group may write to
+    assert ["groupadd", "--system", "hyperwheel-signin"] in fake.commands
+    assert "d /run/hyperwheel-signin 2770 root hyperwheel-signin" in (root / "etc/tmpfiles.d/hyperwheel.conf").read_text()
+    assert ["systemd-tmpfiles", "--create", "/etc/tmpfiles.d/hyperwheel.conf"] in fake.commands
+    assert mode(root / "var/lib/hyperwheel/qc-inbox") == 0o2770
+    assert not (root / "etc/hyperwheel/qc-passwords.json").exists()  # the QC page runs without one
     trusted = root / "etc/hyperwheel/release_allowed_signers"
     assert trusted.read_bytes() == signers.read_bytes() and mode(trusted) == 0o644
     (tmp_path / "other").mkdir()
@@ -351,7 +360,7 @@ def test_image_mode_starts_nothing_and_leaves_the_login_to_first_boot(tmp_path, 
     systemctl = fake.ran("systemctl")
     assert systemctl == [["systemctl", "enable", "hyperwheel-firstboot.service", "hyperwheel-update.timer",
                           "hyperwheel-connect.service", "hyperwheel-dashboard.service", "hyperwheel-viewer.service",
-                          "hyperwheel-firewall.service"]]
+                          "hyperwheel-qc.service", "hyperwheel-firewall.service"]]
     assert not (root / "etc/hyperwheel/viewer").exists()  # each Pi makes its own certificate at first boot
     assert not (root / "etc/hyperwheel/orthanc.json").exists()
     assert not (root / "etc/hyperwheel/orthanc.d/users.json").exists()

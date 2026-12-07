@@ -181,11 +181,9 @@ def test_oe2_hides_what_deletes_or_changes_anything_and_keeps_downloads_and_uplo
 
 def test_the_service_can_check_passwords_and_nothing_more():
     unit = UNITS["hyperwheel-viewer.service"]
-    assert "User=@USER@" in unit and "SupplementaryGroups=shadow" in unit  # the service account: the QC page
+    assert "DynamicUser=yes" in unit and "SupplementaryGroups=shadow" in unit
     assert "LoadCredential=viewer-key:/etc/hyperwheel/viewer/key.pem" in unit
-    assert "LoadCredential=qc-passwords:/etc/hyperwheel/qc-passwords.json" in unit
-    assert "InaccessiblePaths=-/etc/hyperwheel/keys" in unit and "ReadWritePaths=/var/lib/hyperwheel" in unit
-    assert "LoadCredential=keys" not in unit
+    assert "InaccessiblePaths=-/var/lib/hyperwheel -/etc/hyperwheel/keys" in unit
     assert cli.problem(["viewer"]) is None and "viewer" not in cli.help_text(True, False)
 
 

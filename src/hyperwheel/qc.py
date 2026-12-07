@@ -19,6 +19,10 @@ Settings, all outside the release:
 - ``/etc/hyperwheel/qc-passwords.json``: each QC dataset's password, only as a hash. Root-only: the QC page gets it
   from systemd.
 
+The QC page (``qcpage``, its own service) can write nowhere but the QC inbox: each finished form is left there,
+and Hyperwheel's service files it with its session (``file_inbox``), after checking it again. A form that can't be
+filed is set aside and flagged, never uploaded.
+
 A finished form goes to GRIP as a JSON file in its session, through the raw-file upload, named
 ``qc_<form>_<YYYYMMDD_HHMMSS>.json`` (UTC). It's queued as an RRDF file of its session (so retries, key checks and
 flags work the same), but it never counts as RRDF: not in the Upload Monitor's counts, its transfer view or its
@@ -32,6 +36,7 @@ import json
 import logging
 import math
 import re
+import secrets
 import time
 import tomllib
 from collections.abc import Callable
@@ -40,6 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .installer import write_durably
+from .ids import is_uid
 from .orthanc import Orthanc, OrthancError
 from .state import File, Store, Study
 
@@ -49,6 +55,11 @@ KEEP_DAYS = 30
 ETC = Path("/etc/hyperwheel")
 SETTINGS = ETC / "qc.toml"
 FORMS = ETC / "qc-forms"
+INBOX = Path("/var/lib/hyperwheel/qc-inbox")
+INBOX_NAME = re.compile(r"[0-9a-f]{32}\.json")
+SET_ASIDE = "set-aside"
+MAX_INBOX_BYTES = 256 * 1024
+PART_WAIT_S = 3600  # a hidden file still there this long after it was started was never saved whole
 PASSWORDS = ETC / "qc-passwords.json"
 LEVELS = ("session", "series")
 FORM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -57,7 +68,7 @@ MAX_FORM_BYTES = 1024 ** 2
 MAX_TEXT = 4000
 MAX_REVIEWER = 80
 TYPES = ("radio", "selectboxes", "textfield", "textarea")
-OPERATIONS = ("var", "==", "!=", "in", "and", "or", "!")
+OPERATIONS = ("var", "==", "!=", "in", "and")
 
 
 class FormError(ValueError):
@@ -109,7 +120,8 @@ def settings_text(datasets: dict[str, QcDataset]) -> str:
     lines = ["# Written by 'hyperwheel qc setup'. Each dataset with visual QC: its form (in qc-forms/) and level.\n"]
     for name in sorted(datasets):
         d = datasets[name]
-        lines.append(f'\n[datasets."{name}"]\nform = "{d.form}"\nlevel = "{d.level}"\n')
+        # JSON's quoted strings are TOML's basic strings, escapes and all.
+        lines.append(f"\n[datasets.{json.dumps(name)}]\nform = {json.dumps(d.form)}\nlevel = {json.dumps(d.level)}\n")
     return "".join(lines)
 
 
@@ -139,12 +151,12 @@ def read_form(name: str, folder: Path = FORMS) -> tuple[list[dict], str]:
 
 
 def check_form(components: object) -> list[dict]:
-    """The form's questions, flattened, each checked: a known type, a unique key, options for radio and
+    """The form's questions, each checked: a known type, a unique key, options for radio and
     selectboxes, and conditions the Pi can evaluate."""
     if not isinstance(components, list):
         raise FormError("components isn't a list")
     out, keys = [], set()
-    for c in _flat(components):
+    for c in components:
         if not isinstance(c, dict) or not isinstance(c.get("key"), str) or not c["key"]:
             raise FormError("a question has no key")
         if c["key"] in keys or c["key"] == "reviewer":
@@ -165,17 +177,6 @@ def check_form(components: object) -> list[dict]:
     return out
 
 
-def _flat(components: list) -> list:
-    """Questions inside a panel or other container count as the form's own."""
-    out = []
-    for c in components:
-        if isinstance(c, dict) and isinstance(c.get("components"), list) and c.get("type") not in TYPES:
-            out.extend(_flat(c["components"]))
-        else:
-            out.append(c)
-    return out
-
-
 def _check_logic(rule: object, key: str) -> None:
     if isinstance(rule, list):
         for r in rule:
@@ -190,7 +191,7 @@ def _check_logic(rule: object, key: str) -> None:
 
 
 def logic(rule: object, data: dict) -> object:
-    """JsonLogic with var, ==, !=, in, and, or and !, as Flywheel's forms use it."""
+    """JsonLogic with var, ==, !=, in and and, as Flywheel's forms use it."""
     if isinstance(rule, list):
         return [logic(r, data) for r in rule]
     if not isinstance(rule, dict) or len(rule) != 1:
@@ -211,10 +212,6 @@ def logic(rule: object, data: dict) -> object:
         return isinstance(a, str) and isinstance(b, str) and a in b
     if op == "and":
         return all(_truthy(v) for v in values)
-    if op == "or":
-        return any(_truthy(v) for v in values)
-    if op == "!":
-        return not _truthy(values[0])
     raise FormError(f"the Pi can't evaluate {op}")
 
 
@@ -294,7 +291,7 @@ def file_name(form: str, when: float) -> str:
 
 def submit(store: Store, staging: Path, *, study: Study, project_name: str, dataset: str, pi: str, form: str,
            form_sha256: str, answers: dict, reviewer: str, patient_id: str | None, series: dict | None,
-           now: float | None = None) -> File:
+           now: float | None = None, inbox_name: str | None = None) -> File:
     """Write one review as a new file of its session, queued for GRIP. A second review is a second file."""
     now = time.time() if now is None else now
     folder = staging / project_name / study.study_uid / "QC"
@@ -319,11 +316,146 @@ def submit(store: Store, staging: Path, *, study: Study, project_name: str, data
     path = folder / name
     folder.mkdir(parents=True, exist_ok=True)
     write_durably(path, data, 0o640)
-    f = store.add_file(kind="rrdf", name=name, state="pulled", study_id=study.id, path=str(path), size=len(data),
-                       sha256=hashlib.sha256(data).hexdigest())
-    store.add_qc_review(study.id, f.id, form, (series or {}).get("uid"), reviewer)
+    with store.transaction():  # both or neither: a form from the inbox is never filed twice
+        f = store.add_file(kind="rrdf", name=name, state="pulled", study_id=study.id, path=str(path),
+                           size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        store.add_qc_review(study.id, f.id, form, (series or {}).get("uid"), reviewer, now, inbox_name)
     log.info("study %s: QC form %s from the QC page, queued for GRIP as %s", study.study_uid, form, name)
     return f
+
+
+# ---- the inbox: the QC page leaves finished forms, Hyperwheel files them --------------------------------------
+
+
+class InboxProblem(Exception):
+    """A form in the inbox that can't be filed. It's set aside and flagged, never uploaded."""
+
+
+def to_inbox(inbox: Path, *, project: str, study_uid: str, form: str, series_uid: str | None, reviewer: str,
+             answers: dict, submitted_at: float) -> str:
+    """Written by the QC page: one finished form, whole or not at all (a hidden file first, then renamed)."""
+    name = f"{secrets.token_hex(16)}.json"
+    data = json.dumps({"project": project, "study_instance_uid": study_uid, "form": form, "series_uid": series_uid,
+                       "reviewer": reviewer, "answers": answers, "submitted_at": submitted_at}).encode()
+    write_durably(inbox / name, data, 0o640)
+    return name
+
+
+def in_inbox(inbox: Path) -> list[dict]:
+    """The finished forms still waiting to be filed, as the QC page wrote them (for its list of QC sent)."""
+    out = []
+    for path in sorted(inbox.glob("*.json")):
+        try:
+            if path.is_file() and path.stat().st_size <= MAX_INBOX_BYTES:
+                body = json.loads(path.read_bytes())
+                if isinstance(body, dict):
+                    out.append(body)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def file_inbox(store: Store, *, inbox: Path, staging: Path, settings: dict[str, QcDataset],
+               routing, pi: str, orthanc: Orthanc, forms_dir: Path = FORMS, now: float | None = None) -> int:
+    """File each finished form in the inbox with its session, queued for GRIP. One that can't be filed is set
+    aside and flagged, never uploaded. Returns how many were filed. A problem of the Pi's own (Orthanc not
+    answering, the disk) leaves the form where it is, for the next round."""
+    now = time.time() if now is None else now
+    filed = 0
+    try:
+        paths = sorted(inbox.iterdir())
+    except FileNotFoundError:
+        return 0
+    for path in paths:
+        if path.name == SET_ASIDE:
+            continue
+        try:
+            if path.name.startswith("."):
+                if now - path.lstat().st_mtime > PART_WAIT_S:
+                    raise InboxProblem("it was never saved whole")
+                continue  # still being written
+            if store.qc_filed(path.name):
+                path.unlink()  # filed before a restart, removed now
+                continue
+            _file_one(store, path, staging=staging, settings=settings, routing=routing, pi=pi, orthanc=orthanc,
+                      forms_dir=forms_dir, now=now)
+            path.unlink()
+            filed += 1
+        except InboxProblem as e:
+            _set_aside(store, inbox, path, str(e))
+        except (OSError, OrthancError) as e:
+            log.warning("QC inbox: %s not filed yet (%s). Will try again", path.name, e)
+    return filed
+
+
+def _file_one(store: Store, path: Path, *, staging: Path, settings: dict[str, QcDataset], routing, pi: str,
+              orthanc: Orthanc, forms_dir: Path, now: float) -> None:
+    if not INBOX_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+        raise InboxProblem("it isn't a form the QC page wrote")
+    if path.stat().st_size > MAX_INBOX_BYTES:
+        raise InboxProblem("it's too big")
+    try:
+        body = json.loads(path.read_bytes())
+    except ValueError:
+        raise InboxProblem("it isn't readable as a form") from None
+    if not isinstance(body, dict):
+        raise InboxProblem("it isn't readable as a form")
+    project, uid = body.get("project"), body.get("study_instance_uid")
+    d = settings.get(project) if isinstance(project, str) else None
+    if d is None:
+        raise InboxProblem("its dataset has no QC on this Pi")
+    study = store.study_by_uid(uid) if isinstance(uid, str) and is_uid(uid) else None
+    if study is None or study.project != project:
+        raise InboxProblem("its session isn't one of its dataset's")
+    if body.get("form") != d.form:
+        raise InboxProblem("it was filled in on a form the dataset no longer uses")
+    try:
+        components, sha = read_form(d.form, forms_dir)
+        answers = clean_answers(components, body.get("answers"))
+    except FormError as e:
+        raise InboxProblem(f"its answers don't fit the form ({e})") from None
+    if answers != body.get("answers"):
+        raise InboxProblem("its answers don't fit the form")
+    reviewer = body.get("reviewer")
+    if not (isinstance(reviewer, str) and reviewer.strip() and len(reviewer) <= MAX_REVIEWER
+            and reviewer.isprintable()):
+        raise InboxProblem("it has no reviewer's name")
+    when = body.get("submitted_at")
+    if not isinstance(when, (int, float)) or isinstance(when, bool) or not now - 7 * 86400 < when <= now + 300:
+        raise InboxProblem("it has no time it was sent")
+    series = None
+    if d.level == "series":
+        files = [f for f in store.files(study.id, kind="dicom") if f.series_uid == body.get("series_uid")]
+        if not files or not is_uid(files[0].series_uid):
+            raise InboxProblem("its series isn't one of its session's")
+        series = {"uid": files[0].series_uid,
+                  "number": next((f.series_number.strip() for f in files if f.series_number), ""),
+                  "description": next((f.series_description for f in files if f.series_description), "")}
+    elif body.get("series_uid") is not None:
+        raise InboxProblem("its dataset's form is one per session")
+    project_ = routing.projects.get(project)
+    submit(store, staging, study=study, project_name=project,
+           dataset=(project_.client_id or project) if project_ else project, pi=pi, form=d.form, form_sha256=sha,
+           answers=answers, reviewer=reviewer, patient_id=patient_id(store, study, orthanc), series=series,
+           now=float(when), inbox_name=path.name)
+
+
+def patient_id(store: Store, study: Study, orthanc: Orthanc) -> str | None:
+    """As the scanner sent it. A week after upload the Pi's own record has none: then from the kept images."""
+    if study.patient_id is not None:
+        return study.patient_id
+    for row in store.qc_copies(study.id)[:1]:
+        return orthanc.instance_tags(row["orthanc_instance_id"]).get("PatientID")
+    return None
+
+
+def _set_aside(store: Store, inbox: Path, path: Path, why: str) -> None:
+    aside = inbox / SET_ASIDE
+    aside.mkdir(mode=0o750, exist_ok=True)
+    path.rename(aside / path.name)
+    store.raise_flag("QC_FORM_SET_ASIDE", f"A QC form couldn't be filed, so it was set aside and not uploaded: "
+                     f"{why}. Ask your Hyperwheel admin.", level="alert", ref=path.name)
+    log.error("QC inbox: %s set aside (%s). Not uploaded", path.name, why)
 
 
 # ---- the copies ---------------------------------------------------------------------------------------------

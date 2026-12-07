@@ -11,6 +11,7 @@ One row per question and answer, with the columns the parser reads:
 - Acquisition Label (series forms only) is ``<series number>_<description>`` as the old Hyperwheel wrote it.
 - Protocol Name is ``Clinical QC`` for a session form and ``QC`` for a series form, as on Flywheel.
 - A list answer is written as Flywheel wrote it: ``['motion', 'zipper']``.
+- A cell starting with = + - or @ gets a ' in front, so a spreadsheet shows it as text and never runs it.
 - The reviewer's name is the question ``reviewer``. session.id is the StudyInstanceUID, so two sessions that started
   in the same second are never merged.
 
@@ -59,6 +60,11 @@ def answer_text(value: object) -> str:
     return repr([str(v) for v in value]) if isinstance(value, list) else str(value)
 
 
+def cell(text: str) -> str:
+    """A cell a spreadsheet won't run as a formula: one starting with = + - or @ gets a ' in front, the usual way."""
+    return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+
+
 def rows(path: Path) -> list[dict]:
     form = json.loads(path.read_text())
     series = form.get("series")
@@ -74,7 +80,8 @@ def rows(path: Path) -> list[dict]:
         "Created": form.get("submitted_at") or "",
     }
     answers = {"reviewer": form.get("reviewer") or "", **(form.get("answers") or {})}
-    return [{**base, "Question": q, "Answer": answer_text(a)} for q, a in answers.items()]
+    return [{k: cell(v) for k, v in {**base, "Question": q, "Answer": answer_text(a)}.items()}
+            for q, a in answers.items()]
 
 
 def main(argv: list[str] | None = None) -> int:

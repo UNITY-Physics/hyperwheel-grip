@@ -3,7 +3,7 @@ before the network comes up. Run as root.
 
 Into the Pi (everything else is dropped):
 
-- **from the hotspot** (``wlan0``, 192.168.99.0/24): SSH, the Upload Monitor (5000), Orthanc Explorer 2 (8443),
+- **from the hotspot** (``wlan0``, 192.168.99.0/24): SSH, the Upload Monitor (5000), Orthanc Explorer 2 (8443), the QC page (8444),
   and the DHCP and DNS the hotspot needs. Never Orthanc's DICOM port or its REST API;
 - **from the scanner cable** (``eth0``, 10.42.0.0/24): SSH, and DICOM (4242) from the scanner (10.42.0.1) only;
 - ping, and replies to the Pi's own connections, from both.
@@ -35,7 +35,7 @@ log = logging.getLogger("hyperwheel.firewall")
 
 HOTSPOT, CABLE = "wlan0", "eth0"
 HOTSPOT_NET, CABLE_NET, SCANNER = "192.168.99.0/24", "10.42.0.0/24", "10.42.0.1"
-SSH, MONITOR, VIEWER, DICOM = 22, 5000, 8443, 4242
+SSH, MONITOR, VIEWER, QC, DICOM = 22, 5000, 8443, 8444, 4242
 # New SSH connections from one address. A person never comes near this. A script guessing passwords does.
 SSH_NEW_PER_MINUTE, SSH_BURST = 20, 30
 
@@ -82,7 +82,7 @@ table inet hyperwheel {{
 
         tcp dport {SSH} ct state new add @ssh_new {{ ip saddr limit rate over {SSH_NEW_PER_MINUTE}/minute \
 burst {SSH_BURST} packets }} drop
-        iifname "{HOTSPOT}" ip saddr {HOTSPOT_NET} tcp dport {{ {SSH}, {MONITOR}, {VIEWER} }} accept
+        iifname "{HOTSPOT}" ip saddr {HOTSPOT_NET} tcp dport {{ {SSH}, {MONITOR}, {VIEWER}, {QC} }} accept
         iifname "{CABLE}" ip saddr {CABLE_NET} tcp dport {SSH} accept
         iifname "{CABLE}" ip saddr {SCANNER} tcp dport {DICOM} accept
     }}

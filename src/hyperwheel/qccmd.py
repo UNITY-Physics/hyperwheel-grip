@@ -2,8 +2,9 @@
 
 Runs as root (data managers type it without sudo, see ``cli``). The form is one of the files in
 ``/etc/hyperwheel/qc-forms/``, with one form per session or one per series. The password is typed twice, hidden,
-and stored only as a hash (``qc.PASSWORDS``, root-only). Nothing typed goes into a history. After a change,
-Hyperwheel and the QC page restart to use it.
+and stored only as a hash (``qc.PASSWORDS``, root-only). It must differ from every other dataset's, because the QC
+page's sign-in asks only for the password. Nothing typed goes into a history. After a change, Hyperwheel and the QC
+page restart to use it.
 """
 
 from __future__ import annotations
@@ -19,15 +20,16 @@ from . import passwords, qc
 from .config import Routing, SiteConfig, load_routing
 from .datasetscmd import ROUTING, Cancelled, Console, restart_service
 from .installer import write_durably
+from .viewer import SystemHashes
 
 MIN_PASSWORD = 10
 MAX_PASSWORD = 128
-VIEWER = "hyperwheel-viewer.service"
+QC_PAGE = "hyperwheel-qc.service"
 
 
 def restart_all() -> str:
     said = restart_service("QC settings")
-    subprocess.run(["systemctl", "try-restart", VIEWER], capture_output=True)
+    subprocess.run(["systemctl", "try-restart", QC_PAGE], capture_output=True)
     return said + " The QC page restarted too, so reviewers sign in again."
 
 
@@ -58,8 +60,10 @@ class QcSetup:
             c.say(f"  Type a number from 1 to {len(options)}.")
         raise Cancelled()
 
-    def _password(self) -> str:
+    def _password(self, others: dict[str, str]) -> str:
+        """A new QC password, typed twice. Never one another dataset uses: the password says which dataset."""
         c = self.console
+        check = SystemHashes()
         for _ in range(3):
             first = c.ask_hidden(f"New QC password, at least {MIN_PASSWORD} characters (it stays hidden): ")
             if not first:
@@ -69,6 +73,9 @@ class QcSetup:
                 continue
             if c.ask_hidden("The same password again: ") != first:
                 c.say("  The two don't match. Try again.")
+                continue
+            if any(check.matches(first, hashed) for hashed in others.values()):
+                c.say("  Another dataset on this Pi already has that QC password. Choose a different one.")
                 continue
             return first
         raise Cancelled()
@@ -130,7 +137,7 @@ class QcSetup:
                     "One form per session", "One form per series"])]
                 settings[pick] = qc.QcDataset(form, level)
             if what == 1 or pick not in hashes:
-                hashes[pick] = passwords.sha512_crypt(self._password())
+                hashes[pick] = passwords.sha512_crypt(self._password({n: h for n, h in hashes.items() if n != pick}))
         except (Cancelled, EOFError, KeyboardInterrupt):
             c.say("")
             c.say("Stopped. Nothing was changed.")
@@ -138,7 +145,7 @@ class QcSetup:
         self._save(settings, hashes)
         d = settings[pick]
         c.say(f"Saved. QC is on for {label}, form {d.form}, one per {d.level}.")
-        c.say("Reviewers open https://192.168.99.1:8443/qc/ on the hotspot and sign in with the QC password.")
+        c.say("Reviewers open https://192.168.99.1:8444/qc/ on the hotspot and sign in with the QC password.")
         return self._restarted()
 
     def _restarted(self) -> int:

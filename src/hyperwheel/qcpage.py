@@ -1,21 +1,29 @@
-"""The QC page: reviewers look at a dataset's sessions and fill in its QC form. Served by the viewer service (its
-certificate, its slow-down on wrong passwords), under ``/qc/``.
+"""The QC page: reviewers look at a dataset's sessions and fill in its QC form. Runs as ``hyperwheel-qc.service``,
+on a user made by systemd for it alone, at ``https://192.168.99.1:8444/qc/`` (and ``https://127.0.0.1:8444/qc/`` on
+the Pi itself), with the viewer service's certificate.
 
-- **Signed in per dataset**, with that dataset's QC password (``hyperwheel qc setup``). A sign-in gives a random
-  cookie, kept only in memory, for 8 hours. It opens nothing else: not Orthanc Explorer 2, not the Upload Monitor.
+It gets the least it needs. It reads the state store read-only, and the kept images through Orthanc. It writes only
+finished forms, into the QC inbox, where Hyperwheel's service checks each one again and files it with its session
+for GRIP (``qc.file_inbox``). It can't reach the staged files, the upload state or the GRIP keys.
+
+- **Signed in with a dataset's QC password** (``hyperwheel qc setup``, a different one for each dataset), which says
+  which dataset. The sign-in lists no datasets. Wrong passwords are slowed down with the same count as Orthanc
+  Explorer 2's sign-in, checked with the system's own password check. A sign-in gives a random cookie, kept only in
+  memory, for 8 hours. It opens nothing else: not Orthanc Explorer 2, not the Upload Monitor.
 - **Every request is checked on the Pi** against the signed-in dataset: a session, a series or an image of another
   dataset, or one whose QC days are over, is refused, whatever ID is sent.
 - **View only.** Only rendered images (PNG, from Orthanc) reach the browser, never a DICOM file.
-- A finished form is checked here (only questions shown, required ones answered) and queued for GRIP (``qc.submit``).
+- It starts and runs with QC off on every dataset, and with no QC passwords at all.
 """
 
 from __future__ import annotations
 
-import hmac
 import html
 import json
 import logging
+import os
 import re
+import ssl
 import threading
 import time
 from collections.abc import Callable
@@ -23,39 +31,31 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import passwords, qc
+from . import qc
 from .config import Routing, SiteConfig
 from .ids import is_uid, quote_path
 from .orthanc import OrthancClient, OrthancError, OrthancNotFound
 from .state import Store
-from .viewer import Gate, Sessions, same_origin
+from .viewer import (ADDRESSES, MAX_PASSWORD, SHARED_FAILURES, BaseHandler, Gate, Sessions, SharedFailures,
+                     SystemHashes, _nobody, make_server, same_origin, tls_context)
 
 log = logging.getLogger("hyperwheel.qc")
 
+PORT = 8444
 ROOT = "/qc"
 COOKIE = "hyperwheel_qc"
 MAX_SUBMIT = 256 * 1024
 _ORTHANC_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{8}){4}")
 _NOT_DIAGNOSTIC = re.compile(r"\s*-\s*NOT FOR DIAGNOSTIC USE\s*$", re.IGNORECASE)
-
-
-class QcHashes:
-    """Each QC dataset's password hash, as ``hyperwheel qc setup`` stored it."""
-
-    def __init__(self, hashes: dict[str, str]):
-        self.hashes = hashes
-
-    def hash_of(self, dataset: str) -> str | None:
-        return self.hashes.get(dataset)
-
-    def matches(self, password: str, hashed: str) -> bool:
-        return bool(passwords.HASH_PATTERN.fullmatch(hashed)) and passwords.matches(password, hashed)
+NOT_SAVED = ("The form couldn't be saved on the Pi, so it wasn't sent. Your answers are still here. "
+             "Try again in a minute.")
 
 
 def read_hashes(path: Path) -> dict[str, str]:
+    """The QC passwords' hashes, by dataset. None stored (or no file) is none."""
     try:
-        data = json.loads(path.read_text())
-    except FileNotFoundError:
+        data = json.loads(path.read_text() or "{}")
+    except (FileNotFoundError, ValueError):
         return {}
     return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(data, dict) else {}
 
@@ -74,24 +74,34 @@ class QcPage:
     hashes: dict[str, str]
     orthanc: Callable[[], OrthancClient]
     forms_dir: Path = qc.FORMS
+    inbox: Path = qc.INBOX
     clock: Callable[[], float] = time.time
-    gate: Gate = field(default=None)  # type: ignore[assignment]
+    gate: Gate = field(default_factory=Gate)
     sessions: Sessions = field(default_factory=Sessions)
     _patient_ids: dict[int, str | None] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
-    _submit_lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def __post_init__(self):
-        if self.gate is None:
-            self.gate = Gate(hashes=QcHashes(self.hashes), known=lambda d: d in self.datasets and d in self.hashes)
+    # ---- signing in ----------------------------------------------------------------------------------------
+
+    def dataset_of(self, password: str) -> str | None:
+        """The dataset whose QC password this is. Every hash is checked, so the answer takes as long whichever (if
+        any) matches."""
+        found = None
+        candidates = [n for n in sorted(self.datasets) if n in self.hashes]
+        for name in candidates:
+            if self.gate.hashes.matches(password[:MAX_PASSWORD], self.hashes[name]) and found is None:
+                found = name
+        if not candidates:
+            self.gate.hashes.matches(password[:MAX_PASSWORD], _nobody())
+        return found
 
     # ---- what a reviewer of one dataset may see ------------------------------------------------------------
 
     def label(self, name: str) -> str:
         return self.routing.short(name)
 
-    def _store(self, readonly: bool = True) -> Store:
-        return Store(self.site.state_db, readonly=readonly)
+    def _store(self) -> Store:
+        return Store(self.site.state_db, readonly=True)
 
     def _live(self, store: Store, study_id: int, now: float) -> list:
         return [r for r in store.qc_copies(study_id) if r["until"] > now]
@@ -112,38 +122,43 @@ class QcPage:
         with self._lock:
             if study.id in self._patient_ids:
                 return self._patient_ids[study.id]
-        pid = study.patient_id
-        if pid is None:  # removed from the Pi's records after a week: read it from the kept images
-            for row in self._live(store, study.id, self.clock())[:1]:
-                try:
-                    pid = self.orthanc().instance_tags(row["orthanc_instance_id"]).get("PatientID")
-                except OrthancError:
-                    return None
+        try:
+            pid = qc.patient_id(store, study, self.orthanc())
+        except OrthancError:
+            return None
         with self._lock:
             self._patient_ids[study.id] = pid
         return pid
 
     def sessions_of(self, dataset: str) -> list[dict]:
         now = self.clock()
-        out = []
         with self._store() as store:
-            for study in sorted(store.studies(), key=lambda s: (s.study_date or "", s.study_time or "", s.id),
-                                reverse=True):  # newest exam first
-                if study.project != dataset:
-                    continue
-                live = self._live(store, study.id, now)
-                if not live:
-                    continue
+            rows = store.qc_sessions(dataset, now)
+            reviews = self._reviews(store, [r["id"] for r in rows])
+            out = []
+            for row in rows:
+                study = store.study(row["id"])
                 out.append({"id": study.id, "when": _when(study.study_date, study.study_time),
                             "patient_id": self._patient_id(store, study),
-                            "days_left": qc.days_left(live[0]["until"], now),
-                            "reviews": self._reviews(store, study.id)})
+                            "days_left": qc.days_left(row["qc_until"], now),
+                            "reviews": reviews.get(study.study_uid, [])})
         return out
 
-    def _reviews(self, store: Store, study_id: int) -> list[dict]:
-        return [{"form": r["form"], "reviewer": r["reviewer"], "series": r["series_uid"],
-                 "at": time.strftime("%Y-%m-%d %H:%M", time.localtime(r["submitted_at"]))}
-                for r in store.qc_reviews(study_id)]
+    def _reviews(self, store: Store, study_ids: list[int]) -> dict[str, list[dict]]:
+        """QC sent for these sessions, by StudyInstanceUID: those filed, then those still in the inbox."""
+        uids = {store.study(i).study_uid: i for i in study_ids}
+        out: dict[str, list[dict]] = {}
+        at = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t))  # noqa: E731
+        by_id = {i: u for u, i in uids.items()}
+        for r in store.qc_reviews(*study_ids):
+            out.setdefault(by_id[r["study_id"]], []).append(
+                {"form": r["form"], "reviewer": r["reviewer"], "series": r["series_uid"], "at": at(r["submitted_at"])})
+        for body in qc.in_inbox(self.inbox):
+            uid = body.get("study_instance_uid")
+            if uid in uids and isinstance(body.get("submitted_at"), (int, float)):
+                out.setdefault(uid, []).append({"form": str(body.get("form")), "reviewer": str(body.get("reviewer")),
+                                                "series": body.get("series_uid"), "at": at(body["submitted_at"])})
+        return out
 
     def _series(self, store: Store, study) -> list[dict]:
         """The session's kept series, in the order of the exam, each with its kept images in slice order."""
@@ -169,7 +184,7 @@ class QcPage:
         with self._store() as store:
             study = self._study(store, dataset, study_id)
             series = self._series(store, study)
-            reviews = self._reviews(store, study.id)
+            reviews = self._reviews(store, [study.id]).get(study.study_uid, [])
             patient_id = self._patient_id(store, study)
             until = self._live(store, study.id, self.clock())[0]["until"]
         orthanc = self.orthanc()
@@ -180,7 +195,6 @@ class QcPage:
                           "window": window, "bits": bits})
         return {"id": study.id, "when": _when(study.study_date, study.study_time), "patient_id": patient_id,
                 "days_left": qc.days_left(until, self.clock()), "series": shown, "reviews": reviews}
-
     @staticmethod
     def _slices(orthanc: OrthancClient, ids: list[str]) -> tuple[list[list], dict, int]:
         """Frames in slice order (Orthanc's), only of kept images, the series' default window and its bits (for the
@@ -235,6 +249,7 @@ class QcPage:
         return {"name": d.form, "level": d.level, "components": [_public(c) for c in components]}
 
     def submit(self, dataset: str, body: object) -> dict:
+        """Check a finished form, and leave it in the inbox for Hyperwheel to file (it checks it again)."""
         if not isinstance(body, dict):
             raise Refused(400, "Send the form from the QC page.")
         reviewer = " ".join(str(body.get("reviewer") or "").split())
@@ -242,47 +257,67 @@ class QcPage:
             raise Refused(400, f"Please type your name (at most {qc.MAX_REVIEWER} characters).")
         d = self.datasets[dataset]
         try:
-            components, sha = qc.read_form(d.form, self.forms_dir)
+            components, _ = qc.read_form(d.form, self.forms_dir)
             answers = qc.clean_answers(components, body.get("answers"))
         except qc.FormError as e:
             raise Refused(400, str(e)) from None
-        with self._store(readonly=False) as store:
+        with self._store() as store:
             study = self._study(store, dataset, body.get("session"))
-            series = None
+            series_uid = None
             if d.level == "series":
                 uid = body.get("series")
-                found = next((s for s in self._series(store, study) if s["uid"] == uid and is_uid(uid)), None)
-                if found is None:
+                if not (isinstance(uid, str) and is_uid(uid) and uid in {s["uid"] for s in self._series(store, study)}):
                     raise Refused(400, "Pick the series this form is about.")
-                series = {"uid": found["uid"], "number": found["number"], "description": found["description"]}
+                series_uid = uid
             elif body.get("series") is not None:
                 raise Refused(400, "This dataset's form is one per session.")
-            project = self.routing.projects.get(dataset)
-            with self._submit_lock:  # two reviews in the same second get two files, never one overwriting the other
-                f = qc.submit(store, self.site.staging_dir, study=study, project_name=dataset,
-                              dataset=(project.client_id or dataset) if project else dataset, pi=self.site.site,
-                              form=d.form, form_sha256=sha, answers=answers, reviewer=reviewer,
-                              patient_id=self._patient_id(store, study), series=series, now=self.clock())
-            return {"file": f.name, "reviews": self._reviews(store, study.id)}
+            try:
+                qc.to_inbox(self.inbox, project=dataset, study_uid=study.study_uid, form=d.form,
+                            series_uid=series_uid, reviewer=reviewer, answers=answers, submitted_at=self.clock())
+            except OSError as e:
+                log.error("QC page: a form for %s couldn't be saved in the inbox (%s)", dataset, e)
+                raise Refused(503, NOT_SAVED) from None
+            return {"reviews": self._reviews(store, [study.id]).get(study.study_uid, [])}
 
     # ---- the requests ----------------------------------------------------------------------------------------
 
+    def handler(self) -> type[BaseHandler]:
+        page = self
+
+        class Handler(BaseHandler):
+            def _route(self):
+                try:
+                    page.handle(self)
+                except Exception:  # noqa: BLE001 - the page says so, and the reviewer's answers stay in the form
+                    log.exception("QC page: %s %s failed", self.command, urlsplit(self.path).path)
+                    self.close_connection = True
+                    _json(self, 503, {"message": "The Pi couldn't do that just now. Try again in a minute."})
+
+            do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _route
+
+        return Handler
+
     def handle(self, h) -> None:
-        """One request under /qc/, from the viewer's handler ``h``."""
         url = urlsplit(h.path)
         path = url.path
+        if not h.path.startswith("/"):
+            h._drain()
+            return h._send(400, b"Bad request")
+        if path == "/":
+            h._drain()
+            return h._send(303, b"", extra={"Location": ROOT + "/"})
         if path in (ROOT, ROOT + "/sign-in") and h.command == "GET":
             h._drain()
-            if self.sessions.account(_cookie(h)) and path == ROOT:
+            if self.sessions.account(h.cookie(COOKIE)) and path == ROOT:
                 return h._send(303, b"", extra={"Location": ROOT + "/"})
             return self._sign_in_page(h, 200)
         if path == ROOT + "/sign-in" and h.command == "POST":
             return self._sign_in(h)
         if path == ROOT + "/sign-out":
             h._drain()
-            self.sessions.end(_cookie(h))
+            self.sessions.end(h.cookie(COOKIE))
             return h._send(303, b"", extra={"Location": ROOT + "/sign-in", "Set-Cookie": _set_cookie("", 0)})
-        dataset = self.sessions.account(_cookie(h))
+        dataset = self.sessions.account(h.cookie(COOKIE))
         if dataset is None or dataset not in self.datasets:
             h._drain()
             if h.command == "GET" and not path.startswith(ROOT + "/api/"):
@@ -347,9 +382,7 @@ class QcPage:
         return _json(h, 200, result)
 
     def _sign_in_page(self, h, status: int, message: str = "") -> None:
-        options = "".join(f'<option value="{html.escape(n, quote=True)}">{html.escape(self.label(n))}</option>'
-                          for n in sorted(self.datasets, key=self.label) if n in self.hashes)
-        body = SIGN_IN_PAGE.replace("{options}", options).replace("{message}", html.escape(message))
+        body = SIGN_IN_PAGE.replace("{message}", html.escape(message))
         h._send(status, body.encode(), "text/html; charset=utf-8",
                 {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
                                             "frame-ancestors 'none'"})
@@ -359,10 +392,9 @@ class QcPage:
             h._drain()
             return self._sign_in_page(h, 400, "Please sign in on this page.")
         form = parse_qs(h._drain().decode(errors="replace"))
-        dataset = form.get("dataset", [""])[0]
         password = form.get("password", [""])[0]
         address = h.client_address[0]
-        result, wait = self.gate.check(address, dataset, password)
+        result, wait, dataset = self.gate.attempt(address, lambda: self.dataset_of(password), "the QC page")
         del password, form
         if result == "ok":
             token = self.sessions.start(dataset)
@@ -371,17 +403,9 @@ class QcPage:
         if result == "busy":
             return self._sign_in_page(h, 503, "The Pi is busy checking another sign-in. Try again in a moment.")
         seconds = max(1, round(wait))
-        why = "That dataset and password don't match." if result == "wrong" else "Too many tries."
+        why = "That isn't a QC password on this Pi." if result == "wrong" else "Too many tries."
         return self._sign_in_page(h, 401 if result == "wrong" else 429,
                                   f"{why} Wait {seconds} second{'s' if seconds != 1 else ''} before you try again.")
-
-
-def _cookie(h) -> str | None:
-    for part in h.headers.get("Cookie", "").split(";"):
-        name, _, value = part.strip().partition("=")
-        if name == COOKIE:
-            return value
-    return None
 
 
 def _set_cookie(token: str, max_age: int) -> str:
@@ -451,9 +475,50 @@ def _public(c: dict) -> dict:
     return out
 
 
-def load(site: SiteConfig, routing: Routing, orthanc: Callable[[], OrthancClient], hashes_path: Path) -> QcPage:
-    return QcPage(site=site, routing=routing, datasets=qc.load_settings(), hashes=read_hashes(hashes_path),
-                  orthanc=orthanc)
+def main(args: list[str]) -> int:
+    if args == ["--available"]:
+        return 0  # for the unit's ExecCondition: this release has the QC page
+    if args:
+        print("Usage: hyperwheel qc-page")
+        return 2
+    from .config import ConfigError, load_routing, load_site
+    from .installer import VIEWER_CERT, VIEWER_KEY
+    from .keys import KeyProblem, read_secret_json
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    credentials = os.environ.get("CREDENTIALS_DIRECTORY")
+    where = Path(credentials) if credentials else None
+    try:
+        context = tls_context(Path(VIEWER_CERT), where / "viewer-key" if where else Path(VIEWER_KEY))
+        login = read_secret_json("orthanc", where / "orthanc" if where else Path("/etc/hyperwheel/orthanc.json"))
+    except (OSError, ssl.SSLError, KeyProblem) as e:
+        log.error("QC page: can't start (%s).", e)
+        return 1
+    datasets = qc.load_settings()
+    try:
+        site = load_site(Path("/etc/hyperwheel/site.toml"))
+        routing = load_routing(Path("/etc/hyperwheel/routing.toml"), grip=site.grip, test_mode=site.test_mode)
+    except (ConfigError, OSError) as e:
+        log.info("QC page: this Pi isn't set up yet (%s), so no dataset has QC.", e)
+        site, routing, datasets = SiteConfig(site="", staging_dir=Path("/nonexistent"),
+                                             state_db=Path("/nonexistent"), keys_dir=Path("/nonexistent")), \
+            Routing(projects={}), {}
+
+    def orthanc() -> OrthancClient:  # one per request: the service answers several at once
+        return OrthancClient(site.orthanc.url, auth=(login["username"], login["password"]),
+                             timeout_s=site.orthanc.timeout_s)
+
+    hashes = read_hashes(where / "qc-passwords" if where else qc.PASSWORDS)
+    page = QcPage(site=site, routing=routing, datasets=datasets, hashes=hashes, orthanc=orthanc,
+                  gate=Gate(failures=SharedFailures(SHARED_FAILURES)))
+    servers = [make_server(page, address, PORT, context) for address in ADDRESSES]
+    for server in servers[1:]:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    if datasets:
+        log.info("QC page: at https://%s:%d/qc/ for %s.", ADDRESSES[-1], PORT, ", ".join(sorted(datasets)))
+    else:
+        log.info("QC page: running, with QC off on every dataset.")
+    servers[0].serve_forever()
+    return 0
 
 
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; "
@@ -483,11 +548,9 @@ SIGN_IN_PAGE = """<!doctype html>
 <body>
 <main>
   <h1>QC</h1>
-  <p>Pick your dataset and type its QC password. You see only that dataset's sessions.</p>
+  <p>Type your dataset's QC password. You see only that dataset's sessions.</p>
   <p class="message">{message}</p>
   <form method="post" action="/qc/sign-in">
-    <label for="dataset">Dataset</label>
-    <select id="dataset" name="dataset">{options}</select>
     <label for="password">QC password</label>
     <input id="password" name="password" type="password" autocomplete="current-password" autofocus>
     <button type="submit">Sign in</button>
@@ -583,7 +646,9 @@ const back = document.getElementById('back');
 let form = null;
 
 async function api(path, options) {
-  const r = await fetch('/qc/api/' + path, Object.assign({credentials: 'same-origin'}, options || {}));
+  let r;
+  try { r = await fetch('/qc/api/' + path, Object.assign({credentials: 'same-origin'}, options || {})); }
+  catch (e) { throw new Error("The Pi didn't answer. Anything you typed is still here. Try again in a minute."); }
   if (r.status === 401) { location.href = '/qc/sign-in'; throw new Error('Sign in again.'); }
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.message || ('The Pi answered ' + r.status));
@@ -757,8 +822,6 @@ function logic(rule, data) {
   if (op === '!=') return !same(v[0], v[1]);
   if (op === 'in') return Array.isArray(v[1]) ? v[1].some(x => same(x, v[0])) : (typeof v[0] === 'string' && typeof v[1] === 'string' && v[1].includes(v[0]));
   if (op === 'and') return v.every(truthy);
-  if (op === 'or') return v.some(truthy);
-  if (op === '!') return !truthy(v[0]);
   return false;
 }
 function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }

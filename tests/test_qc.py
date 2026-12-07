@@ -16,7 +16,7 @@ import pytest
 from pydicom.uid import generate_uid
 
 from conftest import PATIENT_ID, PROJECT, make_dicom
-from hyperwheel import passwords, qc, qcpage, viewer
+from hyperwheel import passwords, qc, qccmd, qcpage, viewer
 from hyperwheel.config import Project, Routing
 from hyperwheel.dashboard import snapshot
 from hyperwheel.organiser import Organiser
@@ -212,6 +212,19 @@ def _uploaded_study(env, *, qc_on=True):
     return env.store.study(study.id), up
 
 
+def test_a_qc_form_waiting_for_grip_never_changes_the_sessions_state(env):
+    study, up = _uploaded_study(env)
+    f = qc.submit(env.store, env.site.staging_dir, study=study, project_name=PROJECT, dataset="site-a-client",
+                  pi="test", form="clinical-qc", form_sha256="ab" * 32, answers={"quality": "0"}, reviewer="Dr A",
+                  patient_id=PATIENT_ID, series=None, now=env.clock())
+    env.fake.add_fault("PUT", r".*/raw/qc_.*", 503, count=1000)  # GRIP busy: the form waits on the Pi
+    for _ in range(3):
+        up.run_once()
+        env.advance(3600)
+    assert env.store.file(f.id).state == "retry_wait"
+    assert env.store.study(study.id).state == "uploaded"
+
+
 def test_a_review_goes_to_grip_as_its_own_json_file_and_never_changes_the_session(env):
     study, up = _uploaded_study(env)
     before = snapshot(env.store, env.site, env.routing, now=env.clock(), clock_synced=True)
@@ -221,7 +234,8 @@ def test_a_review_goes_to_grip_as_its_own_json_file_and_never_changes_the_sessio
     assert f.name == "qc_clinical-qc_20270115_080000.json" and qc.is_qc_file(f)
     body = json.loads(Path(f.path).read_text())
     assert body == {"form": "clinical-qc", "form_sha256": "ab" * 32, "study_instance_uid": study.study_uid,
-                    "study_date": "20261027", "study_time": "132802", "patient_id": PATIENT_ID, "dataset": "site-a-client", "reviewer": "Dr A",
+                    "study_date": "20261027", "study_time": "132802", "patient_id": PATIENT_ID,
+                    "dataset": "site-a-client", "reviewer": "Dr A",
                     "submitted_at": "2027-01-15T08:00:00Z", "pi": "test", "answers": {"quality": "0"}}
     second = qc.submit(env.store, env.site.staging_dir, study=study, project_name=PROJECT, dataset="site-a-client",
                        pi="test", form="clinical-qc", form_sha256="ab" * 32, answers={"quality": "1"},
@@ -243,7 +257,7 @@ def test_a_review_goes_to_grip_as_its_own_json_file_and_never_changes_the_sessio
 
 
 class Renders:
-    """Orthanc as the QC page uses it."""
+    """Orthanc as the QC page and the inbox use it."""
 
     def __init__(self, tags):
         self.tags = tags
@@ -266,12 +280,16 @@ def oid(n: int) -> str:
     return f"{n:08x}-00000000-00000000-00000000-00000000"
 
 
+SETTINGS = {PROJECT: qc.QcDataset("clinical-qc", "session"), OTHER: qc.QcDataset("clinical-qc", "series")}
+
+
 @pytest.fixture
 def page(env, tmp_path):
     routing = Routing(projects={**env.routing.projects,
                                 OTHER: Project(OTHER, ("other",), "http://x", "http://x/t", client_id="other-client")})
     (tmp_path / "forms").mkdir()
     (tmp_path / "forms" / "clinical-qc.json").write_text(json.dumps(FORM))
+    (tmp_path / "inbox").mkdir()
     ours = env.store.add_study(generate_uid(), state="uploaded", project=PROJECT, study_date="20261207",
                                study_time="101500", patient_id=PATIENT_ID)
     theirs = env.store.add_study(generate_uid(), state="uploaded", project=OTHER, study_date="20261207",
@@ -285,24 +303,51 @@ def page(env, tmp_path):
                            series_number="3", orthanc_instance_id=oid(n))
         env.store.keep_for_qc(oid(n), study.id, series, env.clock() + (-1 if study is old else 5 * DAY))
         tags[oid(n)] = {"PatientID": "from-orthanc", "WindowCenter": "40\\50", "WindowWidth": "80"}
-    p = qcpage.QcPage(site=env.site, routing=routing,
-                      datasets={PROJECT: qc.QcDataset("clinical-qc", "session"), OTHER: qc.QcDataset("clinical-qc",
-                                                                                                    "series")},
+    renders = Renders(tags)
+    p = qcpage.QcPage(site=env.site, routing=routing, datasets=dict(SETTINGS),
                       hashes={PROJECT: passwords.sha512_crypt(PW, rounds=1000),
                               OTHER: passwords.sha512_crypt(OTHER_PW, rounds=1000)},
-                      orthanc=lambda: renders, forms_dir=tmp_path / "forms", clock=env.clock)
-    renders = Renders(tags)
+                      orthanc=lambda: renders, forms_dir=tmp_path / "forms", inbox=tmp_path / "inbox",
+                      clock=env.clock)
     return p, ours, theirs, old, renders
+
+
+def file_inbox(env, p):
+    """What Hyperwheel's service does each round."""
+    return qc.file_inbox(env.store, inbox=p.inbox, staging=env.site.staging_dir, settings=SETTINGS,
+                         routing=p.routing, pi="test", orthanc=p.orthanc(), forms_dir=p.forms_dir, now=env.clock())
 
 
 def test_a_reviewer_sees_only_their_datasets_sessions_still_in_their_qc_days(page):
     p, ours, theirs, old, _ = page
     sessions = p.sessions_of(PROJECT)
     assert [s["id"] for s in sessions] == [ours.id]
-    assert sessions[0] | {"reviews": []} == {"id": ours.id, "when": "2026-12-07 10:15", "patient_id": PATIENT_ID,
-                                             "days_left": 5, "reviews": []}
+    assert sessions[0] == {"id": ours.id, "when": "2026-12-07 10:15", "patient_id": PATIENT_ID, "days_left": 5,
+                           "reviews": []}
     assert [s["id"] for s in p.sessions_of(OTHER)] == [theirs.id]
     assert p.sessions_of(OTHER)[0]["patient_id"] == "from-orthanc"  # a week on, the Pi's own record has none
+
+
+def test_the_session_list_is_one_query_however_many_sessions(page, env):
+    p, *_rest = page
+    for n in range(30):
+        study = env.store.add_study(generate_uid(), state="archived", project=PROJECT, study_date="20261120",
+                                    patient_id=f"P{n}")
+        env.store.keep_for_qc(oid(100 + n), study.id, "1.2.9", env.clock() + DAY)
+    queries = []
+    original = qcpage.Store
+
+    class Counting(original):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._db.set_trace_callback(lambda sql: queries.append(sql) if "qc_copies" in sql else None)
+
+    qcpage.Store = Counting
+    try:
+        assert len(p.sessions_of(PROJECT)) == 31
+    finally:
+        qcpage.Store = original
+    assert len(queries) == 1
 
 
 def test_another_datasets_session_series_or_image_is_refused_by_id(page):
@@ -321,10 +366,10 @@ def test_another_datasets_session_series_or_image_is_refused_by_id(page):
             p.frame(PROJECT, instance, "0", None, None)
     with pytest.raises(qcpage.Refused):
         p.submit(PROJECT, {"session": theirs.id, "reviewer": "x", "answers": {}})
-    assert len(renders.rendered_calls) == 1
+    assert len(renders.rendered_calls) == 1 and not list(p.inbox.iterdir())
 
 
-def test_a_form_from_the_page_is_checked_then_queued(page, env):
+def test_a_form_from_the_page_goes_to_the_inbox_and_hyperwheel_files_it(page, env):
     p, ours, theirs, _, _ = page
     answers = {"reviewer_type": "qc", "quality": "0", "repeat": "0", "motion": "1"}
     with pytest.raises(qcpage.Refused, match="type your name"):
@@ -332,19 +377,89 @@ def test_a_form_from_the_page_is_checked_then_queued(page, env):
     with pytest.raises(qcpage.Refused, match="Please answer: Repeated"):
         p.submit(PROJECT, {"session": ours.id, "reviewer": "Dr A", "answers": {"reviewer_type": "qc", "quality": "0"}})
     result = p.submit(PROJECT, {"session": ours.id, "reviewer": " Dr  A ", "answers": answers})
+    assert [r["reviewer"] for r in result["reviews"]] == ["Dr A"]  # shown at once, while it waits to be filed
+    assert env.store.files(ours.id, kind="rrdf") == []  # the page itself queues nothing
+    assert file_inbox(env, p) == 1 and not list(p.inbox.glob("*.json"))
     f = env.store.files(ours.id, kind="rrdf")[0]
     body = json.loads(Path(f.path).read_text())
     assert body["answers"] == {"reviewer_type": "qc", "quality": "0", "repeat": "0"}  # motion was hidden
     assert body["reviewer"] == "Dr A" and body["dataset"] == PROJECT and "series" not in body
-    assert result["reviews"][0]["reviewer"] == "Dr A"
+    assert body["patient_id"] == PATIENT_ID and body["form_sha256"] == hashlib.sha256(
+        (p.forms_dir / "clinical-qc.json").read_bytes()).hexdigest()
+    assert [r["reviewer"] for r in p.sessions_of(PROJECT)[0]["reviews"]] == ["Dr A"]  # filed: listed once
     # a series form names its series, exactly as in the DICOM, and only one of the session's
     with pytest.raises(qcpage.Refused, match="Pick the series"):
         p.submit(OTHER, {"session": theirs.id, "series": "1.2.999", "reviewer": "Dr B", "answers": answers})
     p.submit(OTHER, {"session": theirs.id, "series": f"1.2.{theirs.id}", "reviewer": "Dr B", "answers": answers})
+    file_inbox(env, p)
     body = json.loads(Path(env.store.files(theirs.id, kind="rrdf")[0].path).read_text())
     assert body["series"] == {"uid": f"1.2.{theirs.id}", "number": "3",
                               "description": "T2 AXI - NOT FOR DIAGNOSTIC USE"}
-    assert body["dataset"] == "other-client"
+    assert body["dataset"] == "other-client" and body["patient_id"] == "from-orthanc"
+
+
+def _inbox_form(p, **changes) -> Path:
+    name = qc.to_inbox(p.inbox, project=PROJECT, study_uid="x", form="clinical-qc", series_uid=None,
+                       reviewer="Dr A", answers={}, submitted_at=0)
+    path = p.inbox / name
+    path.write_text(json.dumps(changes))
+    return path
+
+
+def test_a_bad_form_in_the_inbox_is_set_aside_and_flagged_never_uploaded(page, env):
+    p, ours, theirs, _, _ = page
+    good = {"project": PROJECT, "study_instance_uid": ours.study_uid, "form": "clinical-qc", "series_uid": None,
+            "reviewer": "Dr A", "answers": {"reviewer_type": "qc", "quality": "0", "repeat": "0"},
+            "submitted_at": env.clock()}
+    bad = [
+        {**good, "study_instance_uid": theirs.study_uid},  # another dataset's session
+        {**good, "project": "Nobody"},
+        {**good, "answers": {**good["answers"], "motion": "1"}},  # a hidden answer slipped in
+        {**good, "answers": {"reviewer_type": "qc"}},  # required answers missing
+        {**good, "reviewer": ""},
+        {**good, "series_uid": "1.2.3"},  # this dataset's form is one per session
+        {**good, "form": "other-form"},
+        {**good, "submitted_at": "yesterday"},
+    ]
+    for body in bad:
+        _inbox_form(p, **body)
+    (p.inbox / "notes.txt").write_text("hello")
+    (p.inbox / f"{'0' * 32}.json").write_bytes(b"{not json")
+    part = p.inbox / ".half.json.new"
+    part.write_text("{")
+    young = p.inbox / ".young.json.new"
+    young.write_text("{")
+    import os
+    os.utime(part, (env.clock() - 2 * 3600, env.clock() - 2 * 3600))
+    os.utime(young, (env.clock(), env.clock()))
+    assert file_inbox(env, p) == 0
+    assert env.store.files(kind="rrdf") == []
+    aside = sorted(x.name for x in (p.inbox / qc.SET_ASIDE).iterdir())
+    assert len(aside) == len(bad) + 3 and young.exists()  # still being written: left for now
+    flags = [f for f in env.store.open_flags() if f.code == "QC_FORM_SET_ASIDE"]
+    assert len(flags) == len(bad) + 3 and all(f.level == "alert" for f in flags)
+    assert all("Ask your Hyperwheel admin" in f.detail and ";" not in f.detail for f in flags)
+
+
+def test_a_form_is_filed_once_even_if_the_pi_stops_between_filing_and_tidying(page, env):
+    p, ours, *_rest = page
+    p.submit(PROJECT, {"session": ours.id, "reviewer": "Dr A",
+                       "answers": {"reviewer_type": "qc", "quality": "0", "repeat": "0"}})
+    path = next(p.inbox.glob("*.json"))
+    kept = path.read_bytes()
+    file_inbox(env, p)
+    path.write_bytes(kept)  # as if the Pi stopped before the inbox copy was removed
+    assert file_inbox(env, p) == 0 and not path.exists()
+    assert len(env.store.files(ours.id, kind="rrdf")) == 1
+
+
+def test_if_a_form_cant_be_saved_the_page_says_so(page):
+    p, ours, *_rest = page
+    p.inbox = p.inbox / "missing"
+    with pytest.raises(qcpage.Refused) as e:
+        p.submit(PROJECT, {"session": ours.id, "reviewer": "Dr A",
+                           "answers": {"reviewer_type": "qc", "quality": "0", "repeat": "0"}})
+    assert e.value.status == 503 and "Your answers are still here" in str(e.value)
 
 
 def test_the_page_gives_https_links_only_and_never_loads_from_the_internet(page):
@@ -355,7 +470,7 @@ def test_the_page_gives_https_links_only_and_never_loads_from_the_internet(page)
     assert "http" not in qcpage.APP_PAGE.replace("https://", "")
 
 
-# ---- over HTTP, in the viewer service ---------------------------------------------------------------------------
+# ---- over HTTP, its own service ------------------------------------------------------------------------------
 
 
 def call(port, method, path, *, body=None, headers=None):
@@ -367,31 +482,46 @@ def call(port, method, path, *, body=None, headers=None):
     return r, data
 
 
-@pytest.fixture
-def served(page):
-    p = page[0]
-    v = viewer.Viewer(orthanc=("127.0.0.1", 9), orthanc_login=lambda: {"username": "u", "password": "p"}, qc=p)
-    server = viewer.make_server(v, "127.0.0.1", 0, None)
+def serve(thing):
+    server = viewer.make_server(thing, "127.0.0.1", 0, None)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-    yield server.server_address[1], page
-    server.shutdown()
+    return server
 
 
-def sign_in(port, dataset, password):
-    return call(port, "POST", "/qc/sign-in", body=urlencode({"dataset": dataset, "password": password}),
+@pytest.fixture
+def served(page, tmp_path):
+    p = page[0]
+    shadow = tmp_path / "shadow"
+    shadow.write_text(f"datamanager:{passwords.sha512_crypt('dm-password-x', rounds=1000)}:20000:0:99999:7:::\n")
+    shared = viewer.SharedFailures(tmp_path / "failures.json")
+    p.gate = viewer.Gate(failures=shared)
+    oe2 = viewer.Viewer(gate=viewer.Gate(hashes=viewer.SystemHashes(shadow), failures=shared),
+                        orthanc=("127.0.0.1", 9), orthanc_login=lambda: {"username": "u", "password": "p"})
+    qc_server, oe2_server = serve(p), serve(oe2)
+    yield qc_server.server_address[1], oe2_server.server_address[1], page
+    qc_server.shutdown()
+    oe2_server.shutdown()
+
+
+def sign_in(port, password):
+    return call(port, "POST", "/qc/sign-in", body=urlencode({"password": password}),
                 headers={"Content-Type": "application/x-www-form-urlencoded"})
 
 
-def test_signing_in_opens_one_dataset_and_nothing_else_on_the_pi(served):
-    port, (p, ours, theirs, _, _) = served
+def test_the_password_alone_opens_its_dataset_and_nothing_else_on_the_pi(served):
+    port, oe2_port, (p, ours, theirs, _, _) = served
     r, _ = call(port, "GET", "/qc/api/sessions")
     assert r.status == 401
     r, body = call(port, "GET", "/qc/sign-in")
-    assert r.status == 200 and b"SiteA-Sandbox" in body and b"SiteB-Other" in body
-    r, _ = sign_in(port, PROJECT, OTHER_PW)  # another dataset's password
+    assert r.status == 200 and b"SiteA" not in body and b"SiteB" not in body and b"<select" not in body
+    r, _ = sign_in(port, "not-a-qc-password")
     assert r.status == 401 and r.getheader("Set-Cookie") is None
-    p.gate.failures.clear()
-    r, _ = sign_in(port, PROJECT, PW)
+    p.gate.failures = viewer.Failures()
+    r, _ = sign_in(port, OTHER_PW)
+    other = {"Cookie": r.getheader("Set-Cookie").split(";")[0]}
+    r, body = call(port, "GET", "/qc/api/sessions", headers=other)
+    assert [s["id"] for s in json.loads(body)["sessions"]] == [theirs.id]  # the password said which dataset
+    r, _ = sign_in(port, PW)
     assert r.status == 303 and "Path=/qc;" in r.getheader("Set-Cookie")
     cookie = {"Cookie": r.getheader("Set-Cookie").split(";")[0]}
     r, body = call(port, "GET", "/qc/api/sessions", headers=cookie)
@@ -402,17 +532,44 @@ def test_signing_in_opens_one_dataset_and_nothing_else_on_the_pi(served):
     assert r.status == 404
     r, body = call(port, "GET", f"/qc/api/frame?i={oid(1)}&f=0", headers=cookie)
     assert r.status == 200 and r.getheader("Content-Type") == "image/png" and r.getheader("Cache-Control") == "no-store"
-    # the QC cookie opens nothing of Orthanc Explorer 2, and its cookie nothing of QC
-    r, _ = call(port, "GET", "/studies", headers={**cookie, "Accept": "application/json"})
+
+
+def test_each_sign_in_opens_only_its_own_page(served):
+    port, oe2_port, _ = served
+    r, _ = sign_in(port, PW)
+    qc_cookie = r.getheader("Set-Cookie").split(";")[0]
+    r, _ = call(oe2_port, "POST", "/hyperwheel/sign-in",
+                body=urlencode({"account": "datamanager", "password": "dm-password-x", "next": "/ui/app/"}),
+                headers={"Content-Type": "application/x-www-form-urlencoded"})
+    assert r.status == 303
+    oe2_cookie = r.getheader("Set-Cookie").split(";")[0]
+    # each works where it belongs
+    assert call(port, "GET", "/qc/api/sessions", headers={"Cookie": qc_cookie})[0].status == 200
+    # ... and nowhere else, sent as browsers send them (both cookies go to every port of the Pi)
+    both = {"Cookie": f"{qc_cookie}; {oe2_cookie}"}
+    assert call(oe2_port, "GET", "/studies", headers={"Cookie": qc_cookie, "Accept": "application/json"})[0].status \
+        == 401
+    assert call(port, "GET", "/qc/api/sessions", headers={"Cookie": oe2_cookie})[0].status == 401
+    assert call(port, "GET", "/qc/api/sessions",
+                headers={"Cookie": "hyperwheel_qc=" + oe2_cookie.split("=", 1)[1]})[0].status == 401
+    assert call(oe2_port, "GET", "/studies", headers={"Cookie": "hyperwheel_viewer=" + qc_cookie.split("=", 1)[1],
+                                                      "Accept": "application/json"})[0].status == 401
+    assert call(port, "GET", "/qc/api/sessions", headers=both)[0].status == 200
+
+
+def test_wrong_passwords_are_counted_once_across_both_sign_ins(served):
+    port, oe2_port, _ = served
+    r, _ = sign_in(port, "guess-one")
     assert r.status == 401
-    r, _ = call(port, "GET", "/qc/api/sessions", headers={"Cookie": cookie["Cookie"].replace("hyperwheel_qc",
-                                                                                               "hyperwheel_viewer")})
-    assert r.status == 401
+    r, body = call(oe2_port, "POST", "/hyperwheel/sign-in",
+                   body=urlencode({"account": "datamanager", "password": "dm-password-x", "next": "/ui/app/"}),
+                   headers={"Content-Type": "application/x-www-form-urlencoded"})
+    assert r.status == 429 and r.getheader("Set-Cookie") is None  # the QC page's wrong password counts here too
 
 
 def test_a_form_is_sent_only_from_the_qc_page_itself(served):
-    port, (p, ours, *_rest) = served
-    r, _ = sign_in(port, PROJECT, PW)
+    port, _, (p, ours, *_rest) = served
+    r, _ = sign_in(port, PW)
     cookie = r.getheader("Set-Cookie").split(";")[0]
     body = json.dumps({"session": ours.id, "reviewer": "Dr A",
                        "answers": {"reviewer_type": "qc", "quality": "0", "repeat": "0"}})
@@ -421,21 +578,97 @@ def test_a_form_is_sent_only_from_the_qc_page_itself(served):
     assert r.status == 403
     r, _ = call(port, "POST", "/qc/api/submit", body=body, headers={"Cookie": cookie, "Content-Type": "text/plain"})
     assert r.status == 400
+    assert not list(p.inbox.glob("*.json"))
     r, answer = call(port, "POST", "/qc/api/submit", body=body, headers={
         "Cookie": cookie, "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}",
         "Host": f"127.0.0.1:{port}"})
-    assert r.status == 200 and json.loads(answer)["file"].startswith("qc_clinical-qc_")
+    assert r.status == 200 and json.loads(answer)["reviews"][0]["reviewer"] == "Dr A"
+    assert len(list(p.inbox.glob("*.json"))) == 1
 
 
-def test_no_qc_on_the_pi_means_no_qc_page():
-    v = viewer.Viewer(orthanc=("127.0.0.1", 9), orthanc_login=lambda: {"username": "u", "password": "p"})
-    server = viewer.make_server(v, "127.0.0.1", 0, None)
-    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+def test_it_starts_and_runs_with_qc_off_and_no_passwords(env, tmp_path):
+    assert qcpage.read_hashes(tmp_path / "missing.json") == {}
+    assert qcpage.read_hashes(Path(tmp_path / "empty.json")) == {}
+    (tmp_path / "set.json").write_text("{}")  # what systemd gives it when there's no file (SetCredential)
+    assert qcpage.read_hashes(tmp_path / "set.json") == {}
+    p = qcpage.QcPage(site=env.site, routing=env.routing, datasets={}, hashes={}, orthanc=lambda: None,
+                      inbox=tmp_path)
+    server = serve(p)
     try:
-        r, _ = call(server.server_address[1], "GET", "/qc/")
-        assert r.status == 404
+        port = server.server_address[1]
+        assert call(port, "GET", "/qc/sign-in")[0].status == 200
+        assert sign_in(port, "anything-at-all")[0].status == 401
+        assert call(port, "GET", "/")[0].getheader("Location") == "/qc/"
     finally:
         server.shutdown()
+    assert qcpage.main(["--available"]) == 0
+
+
+# ---- hyperwheel qc setup ----------------------------------------------------------------------------------------
+
+
+class Typed:
+    def __init__(self, answers, hidden):
+        self.answers, self.hidden, self.shown = list(answers), list(hidden), []
+
+    def console(self):
+        from hyperwheel.datasetscmd import Console
+        return Console(ask=lambda q: self.answers.pop(0), ask_hidden=lambda q: self.hidden.pop(0),
+                       say=self.shown.append)
+
+
+@pytest.fixture
+def setup(env, tmp_path):
+    from hyperwheel.sitesetup import render_routing_toml
+    routing_path = tmp_path / "routing.toml"
+    where = {"api_base_url": env.fake.base_url, "token_url": env.fake.token_url}
+    routing_path.write_text(render_routing_toml({PROJECT: {"logins": ["sandbox"], **where},
+                                                 OTHER: {"logins": ["other"], **where}}))
+    (tmp_path / "forms").mkdir()
+    (tmp_path / "forms" / "clinical-qc.json").write_text(json.dumps(FORM))
+    restarts = []
+
+    def run(answers, hidden=()):
+        typed = Typed(answers, hidden)
+        code = qccmd.QcSetup(env.site, routing_path, settings_path=tmp_path / "qc.toml",
+                             passwords_path=tmp_path / "qc-passwords.json", forms_dir=tmp_path / "forms",
+                             console=typed.console(), restart=lambda: restarts.append(1) or "restarted",
+                             is_root=lambda: True).run()
+        return code, typed
+    return run, tmp_path, restarts
+
+
+def test_qc_setup_turns_qc_on_stores_only_a_hash_and_turns_it_off(setup):
+    import stat
+    run, tmp, restarts = setup
+    code, typed = run(["1", "1", "1"], ["short", PW, PW])  # dataset 1, form 1, one per session
+    assert code == 0 and any("at least" in line or "letters" in line for line in typed.shown)
+    assert qc.load_settings(tmp / "qc.toml") == {PROJECT: qc.QcDataset("clinical-qc", "session")}
+    stored = json.loads((tmp / "qc-passwords.json").read_text())
+    assert set(stored) == {PROJECT} and stored[PROJECT].startswith("$6$") and PW not in stored[PROJECT]
+    assert passwords.matches(PW, stored[PROJECT])
+    assert stat.S_IMODE((tmp / "qc-passwords.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((tmp / "qc.toml").stat().st_mode) == 0o644
+    assert PW not in "\n".join(typed.shown) and restarts == [1]
+    # another dataset can't take the same password: it says which dataset
+    code, typed = run(["2", "1", "2"], [PW, PW, OTHER_PW, OTHER_PW])
+    assert code == 0 and any("Another dataset" in line for line in typed.shown)
+    assert qc.load_settings(tmp / "qc.toml")[OTHER] == qc.QcDataset("clinical-qc", "series")
+    # stopping changes nothing
+    before = (tmp / "qc.toml").read_text(), (tmp / "qc-passwords.json").read_text()
+    code, typed = run(["1", ""])
+    assert code == 1 and before == ((tmp / "qc.toml").read_text(), (tmp / "qc-passwords.json").read_text())
+    # off: its settings and its hash go
+    code, typed = run(["1", "3"])
+    assert code == 0 and PROJECT not in qc.load_settings(tmp / "qc.toml")
+    assert PROJECT not in json.loads((tmp / "qc-passwords.json").read_text())
+
+
+def test_qc_toml_quotes_every_value(tmp_path):
+    path = tmp_path / "qc.toml"
+    path.write_text(qc.settings_text({'odd"name\\': qc.QcDataset("clinical-qc", "session")}))
+    import tomllib
+    assert tomllib.loads(path.read_text())["datasets"] == {'odd"name\\': {"form": "clinical-qc", "level": "session"}}
 
 
 def test_the_swoops_enhanced_mr_window_and_frames_are_used():
@@ -467,7 +700,7 @@ def test_forms_from_grip_become_the_exporters_long_csv(tmp_path):
               "patient_id": "P-1", "dataset": "site-a-sandbox", "submitted_at": "2026-12-07T14:30:12Z", "pi": "dev"}
     (tmp_path / "qc_clinical-qc_20261207_143012.json").write_text(json.dumps({
         **common, "form": "clinical-qc", "reviewer": "Dr A",
-        "answers": {"quality_t2_axi": "1", "artifacts_t2_axi": ["motion", "zipper"]}}))
+        "answers": {"quality_t2_axi": "1", "artifacts_t2_axi": ["motion", "zipper"], "notes": "=HYPERLINK(1)"}}))
     (tmp_path / "qc_qc_20261207_150000.json").write_text(json.dumps({
         **common, "form": "qc", "reviewer": "Dr B", "answers": {"quality": "0"},
         "series": {"uid": "1.2.3.4", "number": "7", "description": "T2 (AXI, Fast) -NOT FOR DIAGNOSTIC USE"}}))
@@ -476,21 +709,8 @@ def test_forms_from_grip_become_the_exporters_long_csv(tmp_path):
     assert [(r["Protocol Name"], r["Acquisition Label"], r["Question"], r["Answer"]) for r in got] == [
         ("Clinical QC", "", "reviewer", "Dr A"), ("Clinical QC", "", "quality_t2_axi", "1"),
         ("Clinical QC", "", "artifacts_t2_axi", "['motion', 'zipper']"),
+        ("Clinical QC", "", "notes", "'=HYPERLINK(1)"),
         ("QC", "7_T2_AXI_Fast", "reviewer", "Dr B"), ("QC", "7_T2_AXI_Fast", "quality", "0")]
     assert {(r["Session Label"], r["Session Timestamp"], r["Subject Label"], r["Project Label"]) for r in got} == {
         ("2026-12-07_10_15_02", "2026-12-07T10:15:02", "P-1", "site-a-sandbox")}
     assert got[0]["formresponse.id"] == "qc_clinical-qc_20261207_143012.json" and got[0]["session.id"] == "1.2.3"
-
-
-def test_reviews_sent_at_once_in_the_same_second_are_two_files(page, env):
-    p, ours, *_rest = page
-    answers = {"reviewer_type": "qc", "quality": "0", "repeat": "0"}
-    threads = [threading.Thread(target=p.submit, args=(PROJECT, {"session": ours.id, "reviewer": f"Dr {n}",
-                                                                  "answers": answers})) for n in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    files = env.store.files(ours.id, kind="rrdf")
-    assert len({f.name for f in files}) == 4
-    assert {json.loads(Path(f.path).read_text())["reviewer"] for f in files} == {"Dr 0", "Dr 1", "Dr 2", "Dr 3"}

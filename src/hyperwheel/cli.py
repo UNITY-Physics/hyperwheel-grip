@@ -43,9 +43,9 @@ ADMIN = (
     ("grip address", "Show or change GRIP's address, which sets the region data goes to"),
 )
 
-# run, dashboard, viewer, firewall and connect-watch are the services, and first-boot runs once on a newly flashed Pi
+# run, dashboard, viewer, qc-page, firewall and connect-watch are the services, and first-boot runs once on a newly flashed Pi
 COMMANDS = {"help", "status", "doctor", "datasets", "keys", "scanner", "grip", "qc", "update", "setup", "run", "dashboard", "first-boot",
-            "connect-watch", "viewer", "firewall"}
+            "connect-watch", "viewer", "qc-page", "firewall"}
 DATASETS_ACTIONS = {"list", "add", "change", "remove"}
 # The commands of releases before 0.1.16, which sites may have in their notes.
 OLD_KEYS = {"list": "hyperwheel datasets list", "set": "hyperwheel datasets change"}

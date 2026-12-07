@@ -60,7 +60,7 @@ for p in sys.argv[1:]:
 threading.Event().wait()
 ' "${@:2}" &
 }
-listen hw-pi 22 5000 8443 8042 4242 9999
+listen hw-pi 22 5000 8443 8444 8042 4242 9999
 listen hw-scanner 8080 443
 listen hw-phone 7000
 sleep 1
@@ -84,6 +84,7 @@ check_pi() {
   expect yes "phone: SSH on the Pi"                  hw-phone 192.168.99.1 22
   expect yes "phone: the Upload Monitor"             hw-phone 192.168.99.1 5000
   expect yes "phone: Orthanc Explorer 2"             hw-phone 192.168.99.1 8443
+  expect yes "phone: the QC page"                    hw-phone 192.168.99.1 8444
   expect no  "phone: Orthanc's REST API"             hw-phone 192.168.99.1 8042
   expect no  "phone: Orthanc's DICOM port"           hw-phone 192.168.99.1 4242
   expect no  "phone: anything else on the Pi"        hw-phone 192.168.99.1 9999
@@ -92,6 +93,7 @@ check_pi() {
   expect yes "scanner cable: SSH on the Pi"          hw-scanner 10.42.0.88 22
   expect no  "scanner cable: the Upload Monitor"     hw-scanner 10.42.0.88 5000
   expect no  "scanner cable: Orthanc Explorer 2"     hw-scanner 10.42.0.88 8443
+  expect no  "scanner cable: the QC page"            hw-scanner 10.42.0.88 8444
   expect no  "scanner cable: Orthanc's REST API"     hw-scanner 10.42.0.88 8042
   expect no  "scanner: a connection to the phone"    hw-scanner 192.168.99.50 7000
   expect yes "the Pi: the scanner's web interface"   hw-pi 10.42.0.1 8080

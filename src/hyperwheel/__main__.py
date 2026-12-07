@@ -45,6 +45,9 @@ def _main(argv: list[str]) -> int:
     if argv[:1] == ["viewer"]:  # the service that serves Orthanc Explorer 2, also before setup
         from . import viewer
         return viewer.main(argv[1:])
+    if argv[:1] == ["qc-page"]:  # the QC page's service, also before setup (it then has no datasets)
+        from . import qcpage
+        return qcpage.main(argv[1:])
     if argv[:1] == ["connect-watch"]:  # the unit that looks after Raspberry Pi Connect, also before setup
         from . import connect
         return connect.main(argv[1:])
