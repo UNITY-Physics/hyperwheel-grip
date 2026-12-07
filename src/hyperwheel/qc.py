@@ -125,6 +125,19 @@ def settings_text(datasets: dict[str, QcDataset]) -> str:
     return "".join(lines)
 
 
+def forget_dataset(name: str, settings_path: Path = SETTINGS, passwords_path: Path = PASSWORDS) -> bool:
+    """Take a removed dataset's QC password and settings off the Pi (password first: never a QC password left
+    without a dataset). True if it had any. A settings file that can't be read is left as it is."""
+    from .qcpage import read_hashes
+    hashes, settings = read_hashes(passwords_path), load_settings(settings_path)
+    had = name in hashes or name in settings
+    if hashes.pop(name, None) is not None:
+        write_durably(passwords_path, json.dumps(hashes, indent=2) + "\n", 0o600)
+    if settings.pop(name, None) is not None:
+        write_durably(settings_path, settings_text(settings), 0o644)
+    return had
+
+
 def forms_on_pi(folder: Path = FORMS) -> list[str]:
     try:
         return sorted(p.stem for p in folder.glob("*.json") if FORM_NAME.fullmatch(p.stem) and p.is_file())

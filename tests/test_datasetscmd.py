@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -75,7 +76,9 @@ class Pi:
                     service_start=lambda: self.service.append("start"),
                     restart_dashboard=lambda: self.service.append("dashboard"),
                     update_lock=self.env.tmp / "update" / ".lock", check_lock=self.env.tmp / "update" / ".check",
-                    current=self.env.tmp / "current", clock=self.env.clock)
+                    current=self.env.tmp / "current", clock=self.env.clock,
+                    restart_qc_page=lambda: self.service.append("qc page"),
+                    qc_settings=self.env.tmp / "qc.toml", qc_passwords=self.env.tmp / "qc-passwords.json")
 
     def routing(self):
         return load_routing(self.routing_path, test_mode=True, grip=self.site.grip)
@@ -285,6 +288,47 @@ def test_remove_asks_for_its_name_then_deletes_the_dataset_and_key(pi, env):
     assert pi.run("remove", typed, active=True) == 0, typed.text
     assert pi.routing().projects == {} and not env.keys.path(PROJECT).exists()
     assert pi.service == ["stop", "start", "dashboard"] and pi.restarts == []
+
+
+def test_remove_also_takes_off_its_qc_settings_and_password_and_keeps_the_others(pi, env):
+    from hyperwheel import qc
+    settings, hashes = env.tmp / "qc.toml", env.tmp / "qc-passwords.json"
+    settings.write_text(qc.settings_text({PROJECT: qc.QcDataset("clinical-qc", "session"),
+                                          "other": qc.QcDataset("qc", "series")}))
+    hashes.write_text(json.dumps({PROJECT: "$y$one", "other": "$y$two"}))
+    assert pi.run("remove", Scripted(answers=["1", PROJECT])) == 0
+    assert set(qc.load_settings(settings)) == {"other"} and json.loads(hashes.read_text()) == {"other": "$y$two"}
+    assert stat.S_IMODE(os.stat(hashes).st_mode) == 0o600 and "qc page" in pi.service
+
+
+def test_remove_leaves_an_unreadable_qc_settings_file_as_it_is(pi, env):
+    settings, hashes = env.tmp / "qc.toml", env.tmp / "qc-passwords.json"
+    settings.write_text("[datasets.\"broken\n")
+    hashes.write_text(json.dumps({PROJECT: "$y$one"}))
+    assert pi.run("remove", Scripted(answers=["1", PROJECT])) == 0
+    assert settings.read_text() == "[datasets.\"broken\n" and json.loads(hashes.read_text()) == {}
+
+
+def test_remove_stopped_clearing_qc_keeps_the_dataset_so_it_can_be_run_again(pi, env, monkeypatch):
+    from hyperwheel import qc
+    hashes = env.tmp / "qc-passwords.json"
+    hashes.write_text(json.dumps({PROJECT: "$y$one"}))
+    real = qc.forget_dataset
+    monkeypatch.setattr(qc, "forget_dataset", lambda *a: (_ for _ in ()).throw(OSError(28, "No space left")))
+    typed = Scripted(answers=["1", PROJECT])
+    assert pi.run("remove", typed) == 1 and PROJECT in pi.routing().projects
+    assert "To finish, type: hyperwheel datasets remove" in typed.text
+    monkeypatch.setattr(qc, "forget_dataset", real)
+    assert pi.run("remove", Scripted(answers=["1", PROJECT])) == 0
+    assert pi.routing().projects == {} and json.loads(hashes.read_text()) == {}
+
+
+def test_remove_of_a_dataset_without_qc_leaves_the_qc_files_alone(pi, env):
+    hashes = env.tmp / "qc-passwords.json"
+    hashes.write_text('{"other": "$y$two"}')
+    before = os.stat(hashes).st_mtime_ns
+    assert pi.run("remove", Scripted(answers=["1", PROJECT])) == 0
+    assert os.stat(hashes).st_mtime_ns == before and "qc page" not in pi.service
 
 
 def test_remove_refuses_while_files_wait_unless_they_may_be_deleted(pi, env):
