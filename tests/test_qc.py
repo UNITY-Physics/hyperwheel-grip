@@ -227,7 +227,8 @@ def test_a_qc_form_waiting_for_grip_never_changes_the_sessions_state(env):
     assert env.store.study(study.id).state == "uploaded"
 
 
-def test_a_review_goes_to_grip_as_its_own_json_file_and_never_changes_the_session(env):
+def test_a_review_goes_to_grip_as_its_own_json_file_and_never_changes_the_session(env, caplog):
+    caplog.set_level("INFO")
     study, up = _uploaded_study(env)
     before = snapshot(env.store, env.site, env.routing, now=env.clock(), clock_synced=True)
     f = qc.submit(env.store, env.site.staging_dir, study=study, project_name=PROJECT, dataset="site-a-client",
@@ -253,6 +254,8 @@ def test_a_review_goes_to_grip_as_its_own_json_file_and_never_changes_the_sessio
     assert env.store.file(f.id).state == "deleted" and not Path(f.path).exists()
     assert json.loads(bytes(env.fake.study_for(study.study_uid).raw[f.name].data)) == body
     assert [r["reviewer"] for r in env.store.qc_reviews(study.id)] == ["Dr A", "Dr B"]
+    said = [r.getMessage() for r in caplog.records if f.name in r.getMessage()]
+    assert any(f"QC form {f.name} of study" in m for m in said) and not any("RRDF" in m for m in said)
 
 
 # ---- the page's per-dataset checks ------------------------------------------------------------------------------

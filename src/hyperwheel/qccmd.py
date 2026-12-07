@@ -18,13 +18,12 @@ from pathlib import Path
 
 from . import passwords, qc
 from .config import Routing, SiteConfig, load_routing
-from .datasetscmd import ROUTING, Cancelled, Console, restart_service
+from .datasetscmd import QC_PAGE, ROUTING, Cancelled, Console, restart_service
 from .installer import write_durably
 from .viewer import SystemHashes
 
 MIN_PASSWORD = 10
 MAX_PASSWORD = 128
-QC_PAGE = "hyperwheel-qc.service"
 
 
 def restart_all() -> str:
