@@ -282,7 +282,8 @@ into the long CSV that Flywheel's form exporter wrote, for the UNITY form
 parser.
 
 After a rollback to a release without visual QC, images kept for QC stay in
-Orthanc until they're deleted by hand, and the QC page's service doesn't start.
+Orthanc until they're deleted by hand. The QC page keeps running until the Pi
+next restarts, and from then on its service doesn't start.
 
 ## Keys
 

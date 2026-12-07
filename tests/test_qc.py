@@ -407,6 +407,24 @@ def _inbox_form(p, **changes) -> Path:
     return path
 
 
+def test_one_form_that_fails_never_holds_up_the_others(page, env, monkeypatch):
+    p, ours, *_rest = page
+    answers = {"reviewer_type": "qc", "quality": "0", "repeat": "0"}
+    for who in ("Dr A", "Dr B"):
+        p.submit(PROJECT, {"session": ours.id, "reviewer": who, "answers": answers})
+    real, calls = qc._file_one, []
+
+    def first_fails(store, path, **kw):
+        calls.append(path)
+        if len(calls) == 1:
+            raise TypeError("unexpected")
+        return real(store, path, **kw)
+
+    monkeypatch.setattr(qc, "_file_one", first_fails)
+    assert file_inbox(env, p) == 1 and len(list(p.inbox.glob("*.json"))) == 1  # kept for the next round
+    assert file_inbox(env, p) == 1 and not list(p.inbox.glob("*.json"))
+
+
 def test_a_bad_form_in_the_inbox_is_set_aside_and_flagged_never_uploaded(page, env):
     p, ours, theirs, _, _ = page
     good = {"project": PROJECT, "study_instance_uid": ours.study_uid, "form": "clinical-qc", "series_uid": None,
@@ -494,9 +512,10 @@ def served(page, tmp_path):
     p = page[0]
     shadow = tmp_path / "shadow"
     shadow.write_text(f"datamanager:{passwords.sha512_crypt('dm-password-x', rounds=1000)}:20000:0:99999:7:::\n")
-    shared = viewer.SharedFailures(tmp_path / "failures.json")
-    p.gate = viewer.Gate(failures=shared)
-    oe2 = viewer.Viewer(gate=viewer.Gate(hashes=viewer.SystemHashes(shadow), failures=shared),
+    # two services: each with its own object, sharing only the file
+    p.gate = viewer.Gate(failures=viewer.SharedFailures(tmp_path / "failures.json"))
+    oe2 = viewer.Viewer(gate=viewer.Gate(hashes=viewer.SystemHashes(shadow),
+                                         failures=viewer.SharedFailures(tmp_path / "failures.json")),
                         orthanc=("127.0.0.1", 9), orthanc_login=lambda: {"username": "u", "password": "p"})
     qc_server, oe2_server = serve(p), serve(oe2)
     yield qc_server.server_address[1], oe2_server.server_address[1], page
@@ -517,7 +536,7 @@ def test_the_password_alone_opens_its_dataset_and_nothing_else_on_the_pi(served)
     assert r.status == 200 and b"SiteA" not in body and b"SiteB" not in body and b"<select" not in body
     r, _ = sign_in(port, "not-a-qc-password")
     assert r.status == 401 and r.getheader("Set-Cookie") is None
-    p.gate.failures = viewer.Failures()
+    (p.gate.failures.path).unlink()
     r, _ = sign_in(port, OTHER_PW)
     other = {"Cookie": r.getheader("Set-Cookie").split(";")[0]}
     r, body = call(port, "GET", "/qc/api/sessions", headers=other)

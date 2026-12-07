@@ -383,7 +383,7 @@ def file_inbox(store: Store, *, inbox: Path, staging: Path, settings: dict[str, 
             filed += 1
         except InboxProblem as e:
             _set_aside(store, inbox, path, str(e))
-        except (OSError, OrthancError) as e:
+        except Exception as e:  # noqa: BLE001 - Orthanc, the disk, the database: kept, and never holding up the rest
             log.warning("QC inbox: %s not filed yet (%s). Will try again", path.name, e)
     return filed
 
