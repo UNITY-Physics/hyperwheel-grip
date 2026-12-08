@@ -746,10 +746,13 @@ const remember = name => { try { localStorage.setItem('qc-reviewer', JSON.string
 const forget = () => { try { localStorage.removeItem('qc-reviewer'); } catch (e) { /* private browsing */ } };
 try { if (JSON.parse(localStorage.getItem('qc-reviewer') || '{}').signin !== signin) forget(); } catch (e) { forget(); }
 // Answers typed when the sign-in runs out are kept on this device and put back after signing in again.
-const draft = () => { try { return JSON.parse(localStorage.getItem('qc-draft') || 'null'); } catch (e) { return null; } };
+const draft = () => {  // for one hour at most: after that the next reviewer starts with an empty form
+  try { const d = JSON.parse(localStorage.getItem('qc-draft') || 'null'); return d && Date.now() - d.at < 3600e3 ? d : null; }
+  catch (e) { return null; }
+};
 const keepDraft = d => { try { localStorage.setItem('qc-draft', JSON.stringify(d)); } catch (e) { /* private browsing */ } };
 const dropDraft = () => { try { localStorage.removeItem('qc-draft'); } catch (e) { /* private browsing */ } };
-document.querySelector('header form').addEventListener('submit', forget);
+document.querySelector('header form').addEventListener('submit', () => { forget(); dropDraft(); });
 
 async function api(path, options) {
   let r;
@@ -986,7 +989,7 @@ function buildForm(session, views, viewer, sent, restored) {
       const box = $('div', {class: 'choice' + (long ? ' stack' : ''), role: 'radiogroup'});
       const pick = value => { for (const b of box.children) { b.classList.toggle('on', b.dataset.value === value); b.setAttribute('aria-pressed', b.dataset.value === value); } };
       for (const v of values) box.append($('button', {type: 'button', 'aria-pressed': 'false', onclick: () => {
-        pick(v.value); set(c, v.value); if (fills.has(c.key)) fills.get(c.key)(values.indexOf(v));
+        pick(v.value); set(c, v.value); if (fills.has(c.key)) fills.get(c.key)(v.label);
       }, 'data-value': v.value}, v.label));
       pick(answers[c.key]);
       return [box, hints(c)];
@@ -1034,8 +1037,11 @@ function buildForm(session, views, viewer, sent, restored) {
       // Picking Acquisition 1 or 2 there fills in that run's series number, which the reviewer can still change.
       const number = compare && form.components.find(x => x.type === 'textfield' && /series_number/i.test(x.key) &&
                                                           (sequenceOf(x.key) || []).join('_').toLowerCase() === seq.join('_').toLowerCase());
-      if (number) fills.set(c.key, i => {
-        const s = session.series[card.matches[i]], box = texts.get(number.key);
+      if (number) fills.set(c.key, label => {
+        // From the option's wording, never its position: Acquisition 1 (first) or Acquisition 2 (repeat), else nothing.
+        const first = /acquisition\s*1\b|\bfirst\b/i.test(label), repeat = /acquisition\s*2\b|\brepeat\b/i.test(label);
+        if (first === repeat) return;
+        const s = session.series[card.matches[first ? 0 : 1]], box = texts.get(number.key);
         if (s && s.number && box) { box.value = String(s.number); set(number, box.value); }
       });
       row = $('div', {class: 'q'}, $('div', {class: 'lab'}, c.label || c.key, c.required ? $('span', {class: 'req'}, ' *') : null, compare), input(c));
@@ -1074,7 +1080,7 @@ function buildForm(session, views, viewer, sent, restored) {
     return s ? s.uid : null;
   }
   function keep() {
-    if (Object.keys(answers).length) keepDraft({session: session.id, series: seriesTarget(), answers});
+    if (Object.keys(answers).length) keepDraft({session: session.id, series: seriesTarget(), answers, at: Date.now()});
   }
   function shownSeries(indexes) {
     for (const card of cards) card.el.classList.toggle('cur', card.matches.some(i => indexes.includes(i)));
@@ -1202,5 +1208,6 @@ document.addEventListener('keydown', e => {
 });
 back.addEventListener('click', () => { activeView = null; current = null; showSessions(); });
 const kept = draft();
+if (!kept) dropDraft();
 if (kept && kept.session != null) openSession(kept.session, kept); else showSessions();
 """
