@@ -757,7 +757,7 @@ async function api(path, options) {
   catch (e) { throw new Error("The Pi didn't answer. Anything you typed is still here. Try again in a minute."); }
   if (r.status === 401) { if (current) current.keep(); forget(); location.href = '/qc/sign-in'; throw new Error('Sign in again.'); }
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(body.message || ('The Pi answered ' + r.status));
+  if (!r.ok) throw Object.assign(new Error(body.message || ('The Pi answered ' + r.status)), {status: r.status});
   return body;
 }
 const frameUrl = (slice, w) => '/qc/api/frame?i=' + encodeURIComponent(slice[0]) + '&f=' + slice[1] +
@@ -1122,7 +1122,7 @@ async function openSession(id, restore) {
   try {
     [session, form] = await Promise.all([api('session?id=' + id), form ? Promise.resolve(form) : api('form')]);
   } catch (e) {
-    if (restore && !/didn't answer/.test(e.message)) dropDraft();  // the session is gone, not just out of reach
+    if (restore && e.status === 404) dropDraft();  // the session is gone, not just out of reach for now
     back.hidden = false; main.replaceChildren($('p', {class: 'page bad'}, e.message)); return;
   }
   back.hidden = false;
