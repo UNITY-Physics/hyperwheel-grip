@@ -94,8 +94,8 @@ class Service:
         store.set_cursor(HEARTBEAT, int(self.clock()))
         reach.record_scanner(store, self.scanner_probe(self.site), self.clock())
         organiser.follow()
+        self.let_go_for_space(store)  # before the QC copies: those are small and the only way to review
         self.clean_qc_copies(store, organiser)
-        self.let_go_for_space(store)
         self.file_qc_forms(store, organiser)
         puller.pull_once()
         if self.clock() - self._last_housekeeping >= self.housekeeping_every_s:
@@ -107,8 +107,10 @@ class Service:
         try:
             orthanc = organiser.orthanc
             disk = self.site.staging_dir if self.site.staging_dir.exists() else Path("/")
+            # While sessions waiting for the backup can still be let go, they free the space, not the QC copies.
+            backup_first = backup.frees_space(store, self.backup)
             qc.clean_copies(store, orthanc, now=self.clock(), warn_free_gb=self.site.disk.warn_free_gb,
-                            free_gb=lambda: shutil.disk_usage(disk).free / 1024 ** 3)
+                            free_gb=lambda: float("inf") if backup_first else shutil.disk_usage(disk).free / 1024 ** 3)
         except Exception:
             log.exception("QC copies: clean-up failed this round. Tried again next round")
 
@@ -154,11 +156,21 @@ class Service:
         self._loop("local", self.local_every_s, lambda: self.local_round(store, organiser, puller))
         store.close()
 
+    def make_uploader(self, store: Store) -> Uploader:
+        return Uploader(store, self.site, self.routing, self.keys, self.orthanc_factory(), clock=self.clock,
+                        qc_projects=frozenset(self.qc), backup_settings=self.backup, **self.uploader_options)
+
     def _upload_loop(self) -> None:
         store = Store(self.site.state_db, clock=self.clock)
-        uploader = Uploader(store, self.site, self.routing, self.keys, self.orthanc_factory(), clock=self.clock,
-                            qc_projects=frozenset(self.qc), backup_settings=self.backup, **self.uploader_options)
+        uploader = self.make_uploader(store)
         self._loop("upload", self.upload_every_s, lambda: self.upload_round(uploader))
+        store.close()
+
+    def _backup_loop(self) -> None:
+        """Copies to the backup drives, on its own so a big RRDF file never holds up receiving or uploading."""
+        store = Store(self.site.state_db, clock=self.clock)
+        writer = backup.Writer(store, self.routing, self.backup, clock=self.clock)
+        self._loop("backup", self.local_every_s, writer.run_once)
         store.close()
 
     def _guard(self, loop: Callable[[], None]) -> Callable[[], None]:
@@ -192,6 +204,8 @@ class Service:
         Store(self.site.state_db).close()  # create or migrate before the loops start
         threads = [threading.Thread(target=self._guard(self._local_loop), name="local", daemon=True),
                    threading.Thread(target=self._guard(self._upload_loop), name="upload", daemon=True)]
+        if self.backup:
+            threads.append(threading.Thread(target=self._guard(self._backup_loop), name="backup", daemon=True))
         for t in threads:
             t.start()
         for sig in (signal.SIGTERM, signal.SIGINT):

@@ -14,6 +14,7 @@ dependencies = [
     "requests==2.32.3",
     "pydicom==3.0.1",
     "paramiko==3.5.1",
+    "pyrage==1.4.0",
 ]
 
 [project.scripts]
