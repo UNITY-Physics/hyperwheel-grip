@@ -301,6 +301,18 @@ def test_remove_also_takes_off_its_qc_settings_and_password_and_keeps_the_others
     assert stat.S_IMODE(os.stat(hashes).st_mode) == 0o600 and "qc page" in pi.service
 
 
+def test_remove_clears_the_qc_password_before_the_qc_settings(pi, env, monkeypatch):
+    """A stop between the two writes leaves no QC dataset that anyone can still sign in to."""
+    from hyperwheel import qc
+    settings, hashes = env.tmp / "qc.toml", env.tmp / "qc-passwords.json"
+    settings.write_text(qc.settings_text({PROJECT: qc.QcDataset("clinical-qc", "session")}))
+    hashes.write_text(json.dumps({PROJECT: "$y$one"}))
+    written = []
+    monkeypatch.setattr(qc, "write_durably", lambda path, *a: written.append(Path(path).name))
+    assert pi.run("remove", Scripted(answers=["1", PROJECT])) == 0
+    assert written == ["qc-passwords.json", "qc.toml"]
+
+
 def test_remove_leaves_an_unreadable_qc_settings_file_as_it_is(pi, env):
     settings, hashes = env.tmp / "qc.toml", env.tmp / "qc-passwords.json"
     settings.write_text("[datasets.\"broken\n")

@@ -744,15 +744,23 @@ const remembered = () => {
 };
 const remember = name => { try { localStorage.setItem('qc-reviewer', JSON.stringify({signin, name})); } catch (e) { /* private browsing */ } };
 const forget = () => { try { localStorage.removeItem('qc-reviewer'); } catch (e) { /* private browsing */ } };
-document.querySelector('header form').addEventListener('submit', forget);
+try { if (JSON.parse(localStorage.getItem('qc-reviewer') || '{}').signin !== signin) forget(); } catch (e) { forget(); }
+// Answers typed when the sign-in runs out are kept on this device and put back after signing in again.
+const draft = () => {  // for one hour at most: after that the next reviewer starts with an empty form
+  try { const d = JSON.parse(localStorage.getItem('qc-draft') || 'null'); return d && Date.now() - d.at < 3600e3 ? d : null; }
+  catch (e) { return null; }
+};
+const keepDraft = d => { try { localStorage.setItem('qc-draft', JSON.stringify(d)); } catch (e) { /* private browsing */ } };
+const dropDraft = () => { try { localStorage.removeItem('qc-draft'); } catch (e) { /* private browsing */ } };
+document.querySelector('header form').addEventListener('submit', () => { forget(); dropDraft(); });
 
 async function api(path, options) {
   let r;
   try { r = await fetch('/qc/api/' + path, Object.assign({credentials: 'same-origin'}, options || {})); }
   catch (e) { throw new Error("The Pi didn't answer. Anything you typed is still here. Try again in a minute."); }
-  if (r.status === 401) { forget(); location.href = '/qc/sign-in'; throw new Error('Sign in again.'); }
+  if (r.status === 401) { if (current) current.keep(); forget(); location.href = '/qc/sign-in'; throw new Error('Sign in again.'); }
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(body.message || ('The Pi answered ' + r.status));
+  if (!r.ok) throw Object.assign(new Error(body.message || ('The Pi answered ' + r.status)), {status: r.status});
   return body;
 }
 const frameUrl = (slice, w) => '/qc/api/frame?i=' + encodeURIComponent(slice[0]) + '&f=' + slice[1] +
@@ -950,9 +958,9 @@ function hints(c) {
     withHint.map(v => $('div', {}, $('b', {}, v.label + ': '), line(v)))));
 }
 
-function buildForm(session, views, viewer, sent) {
-  const answers = {};
-  const rows = new Map(), cards = [];
+function buildForm(session, views, viewer, sent, restored) {
+  const answers = Object.assign({}, restored);
+  const rows = new Map(), cards = [], texts = new Map(), fills = new Map();
   const reviewer = $('input', {type: 'text', id: 'reviewer', class: 't', maxlength: 80, autocomplete: 'name'});
   reviewer.value = remembered();
   const nameRow = $('div', {class: 'q'}, $('label', {class: 'f', for: 'reviewer'}, 'Your name ', $('span', {class: 'req'}, '*')), reviewer);
@@ -962,6 +970,7 @@ function buildForm(session, views, viewer, sent) {
   scroll.append(failed);
   if (sent) scroll.append($('div', {class: 'sent'}, '✓ ', $('b', {}, 'Sent by ' + sent.name + ' at ' + sent.at + '.'),
                                     ' It goes to GRIP with this session. You can send another.'));
+  if (restored) scroll.append($('div', {class: 'already'}, 'The answers you typed before signing in again are back. Check them before you send.'));
   if (session.reviews.length) scroll.append($('div', {class: 'already'}, 'QC sent for this session:',
     $('ul', {}, session.reviews.map(r => $('li', {}, r.form + ' by ' + r.reviewer + ', ' + r.at +
       (r.series ? ' (series ' + ((session.series.find(s => s.uid === r.series) || {}).number || '?') + ')' : ''))))));
@@ -978,15 +987,18 @@ function buildForm(session, views, viewer, sent) {
       const values = c.values || [];
       const long = values.some(v => v.label.length > 22) || values.reduce((n, v) => n + v.label.length, 0) > 44;
       const box = $('div', {class: 'choice' + (long ? ' stack' : ''), role: 'radiogroup'});
+      const pick = value => { for (const b of box.children) { b.classList.toggle('on', b.dataset.value === value); b.setAttribute('aria-pressed', b.dataset.value === value); } };
       for (const v of values) box.append($('button', {type: 'button', 'aria-pressed': 'false', onclick: () => {
-        for (const b of box.children) { b.classList.toggle('on', b.dataset.value === v.value); b.setAttribute('aria-pressed', b.dataset.value === v.value); }
-        set(c, v.value);
+        pick(v.value); set(c, v.value); if (fills.has(c.key)) fills.get(c.key)(v.label);
       }, 'data-value': v.value}, v.label));
+      pick(answers[c.key]);
       return [box, hints(c)];
     }
     if (c.type === 'selectboxes') {
       const box = $('div', {class: 'chips', role: 'group'});
-      for (const v of c.values || []) box.append($('button', {type: 'button', 'aria-pressed': 'false', 'data-value': v.value, onclick: e => {
+      const was = answers[c.key] || [];
+      for (const v of c.values || []) box.append($('button', {type: 'button', 'aria-pressed': String(was.includes(v.value)),
+                                                             class: was.includes(v.value) ? 'on' : '', 'data-value': v.value, onclick: e => {
         const b = e.currentTarget; b.classList.toggle('on'); b.setAttribute('aria-pressed', b.classList.contains('on'));
         const ticked = [...box.children].filter(x => x.classList.contains('on')).map(x => x.dataset.value);
         set(c, ticked.length ? ticked : undefined);
@@ -994,7 +1006,9 @@ function buildForm(session, views, viewer, sent) {
       return [box, hints(c)];
     }
     const box = c.type === 'textarea' ? $('textarea', {class: 't', maxlength: 4000}) : $('input', {type: 'text', class: 't', maxlength: 4000});
+    box.value = answers[c.key] || '';
     box.addEventListener('input', () => set(c, box.value.trim() ? box.value : undefined));
+    texts.set(c.key, box);
     return [box];
   }
   const bySeq = new Map();
@@ -1020,6 +1034,16 @@ function buildForm(session, views, viewer, sent) {
       const compare = card && card.matches.length > 1 && c.type === 'radio' && /^\s*which\b.*\bseries\b/i.test(c.label || '')
         ? $('button', {type: 'button', class: 'compare', onclick: () => viewer.compare(card.matches[0], card.matches[1])}, 'Compare side by side')
         : null;
+      // Picking Acquisition 1 or 2 there fills in that run's series number, which the reviewer can still change.
+      const number = compare && form.components.find(x => x.type === 'textfield' && /series_number/i.test(x.key) &&
+                                                          (sequenceOf(x.key) || []).join('_').toLowerCase() === seq.join('_').toLowerCase());
+      if (number) fills.set(c.key, label => {
+        // From the option's wording, never its position: Acquisition 1 (first) or Acquisition 2 (repeat), else nothing.
+        const first = /acquisition\s*1\b|\bfirst\b/i.test(label), repeat = /acquisition\s*2\b|\brepeat\b/i.test(label);
+        if (first === repeat) return;
+        const s = session.series[card.matches[first ? 0 : 1]], box = texts.get(number.key);
+        if (s && s.number && box) { box.value = String(s.number); set(number, box.value); }
+      });
       row = $('div', {class: 'q'}, $('div', {class: 'lab'}, c.label || c.key, c.required ? $('span', {class: 'req'}, ' *') : null, compare), input(c));
     }
     rows.set(c.key, row);
@@ -1049,9 +1073,14 @@ function buildForm(session, views, viewer, sent) {
 
   function seriesTarget() {
     if (form.level !== 'series') return null;
-    const s = views[0] && views[0].series;
-    target.textContent = s ? 'This form is about series ' + (s.number || '') + ': ' + s.label + ' (the left image).' : 'Pick a series.';
+    const v = views.includes(activeView) ? activeView : views[0];  // the selected side
+    const s = v && v.series;
+    const side = views.length > 1 ? (v === views[0] ? ' (the left image)' : ' (the right image)') : '';
+    target.textContent = s ? 'This form is about series ' + (s.number || '') + ': ' + s.label + side + '.' : 'Pick a series.';
     return s ? s.uid : null;
+  }
+  function keep() {
+    if (Object.keys(answers).length) keepDraft({session: session.id, series: seriesTarget(), answers, at: Date.now()});
   }
   function shownSeries(indexes) {
     for (const card of cards) card.el.classList.toggle('cur', card.matches.some(i => indexes.includes(i)));
@@ -1089,16 +1118,19 @@ function buildForm(session, views, viewer, sent) {
     }
   });
   refresh();
-  return {el, seriesTarget, shownSeries};
+  return {el, seriesTarget, shownSeries, keep};
 }
 let current = null;
 
-async function openSession(id) {
+async function openSession(id, restore) {
   main.className = ''; main.replaceChildren($('p', {class: 'page muted'}, 'Loading ...'));
   let session;
   try {
     [session, form] = await Promise.all([api('session?id=' + id), form ? Promise.resolve(form) : api('form')]);
-  } catch (e) { main.replaceChildren($('p', {class: 'page bad'}, e.message)); return; }
+  } catch (e) {
+    if (restore && e.status === 404) dropDraft();  // the session is gone, not just out of reach for now
+    back.hidden = false; main.replaceChildren($('p', {class: 'page bad'}, e.message)); return;
+  }
   back.hidden = false;
   meta.textContent = session.when + ' · ID ' + (session.patient_id ?? 'not known');
   days.textContent = daysLeft(session.days_left); days.hidden = false;
@@ -1159,10 +1191,11 @@ async function openSession(id) {
   };
   const show = i => (active || views[0]).pick(i);
   const sideBySide = (first, repeat) => { two(); views[0].pick(first); views[1].pick(repeat); };
-  current = buildForm(session, views, {show, compare: sideBySide}, null);
+  current = buildForm(session, views, {show, compare: sideBySide}, null, restore && restore.answers);
   main.className = 'session';
   main.replaceChildren(rail, viewer, current.el);
-  if (session.series.length) views[0].pick(0);
+  if (session.series.length) views[0].pick(Math.max(0, session.series.findIndex(s => restore && s.uid === restore.series)));
+  if (restore) dropDraft();
 }
 
 document.addEventListener('keydown', e => {
@@ -1174,5 +1207,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { view.go(view.slice + 1); e.preventDefault(); }
 });
 back.addEventListener('click', () => { activeView = null; current = null; showSessions(); });
-showSessions();
+const kept = draft();
+if (!kept) dropDraft();
+if (kept && kept.session != null) openSession(kept.session, kept); else showSessions();
 """

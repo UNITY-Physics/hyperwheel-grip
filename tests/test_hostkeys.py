@@ -166,6 +166,10 @@ def test_status_prints_the_notice(env, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "  [notice] At " in out and fingerprint(KEY_B)[:19] in out
     assert "  DICOM 1 on the Pi, 0 on GRIP. No RRDF." in out
+    assert "QC page" not in out  # no dataset has QC on
+    monkeypatch.setattr("hyperwheel.qc.load_settings", lambda: {"sandbox": object()})
+    assert entry.main(["--site", str(site), "--routing", str(routing), "status"]) == 0
+    assert "QC page: https://192.168.99.1:8444/qc/" in capsys.readouterr().out
 
 
 # ---- a real SSH connection: two scanners on one address ---------------------------------------
