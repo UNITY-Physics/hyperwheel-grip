@@ -55,6 +55,9 @@ LET_GO_WAIT_S = 300  # how long a session let go may take to be deleted before t
 COPYING = "backup.copying"  # cursor: 1 while a file is being written to a drive
 DRIVE_SEEN = "backup.drive_seen."  # cursor per dataset: when its drive was last there
 DRIVE_FULL = "backup.drive_full."  # cursor per dataset: when its drive last ran out of space, 0 once it takes files
+SESSION_DUE = "backup.session_due."  # cursor per session: 1 while its session.json on the drive is out of date
+UNREADABLE = "BACKUP_UNREADABLE"
+MISMATCH = "BACKUP_CHECKSUM"
 _UNSAFE = re.compile(r'[\x00-\x1f/\\:*?"<>|]')  # not allowed in exFAT names
 
 
@@ -198,22 +201,35 @@ def find_drive(name: str, b: BackupDataset, drives: Path = DRIVES,
     return None
 
 
+class SourceError(OSError):
+    """The Pi's own copy couldn't be read: a problem with that file, not with the drive."""
+
+
 class _Hashing:
     """A file wrapper that hashes what goes through it and counts the bytes."""
 
     def __init__(self, f):
-        self.f, self.sha, self.size = f, hashlib.sha256(), 0
+        self.f, self.sha, self.size, self.failed = f, hashlib.sha256(), 0, None
 
     def read(self, n: int = -1) -> bytes:
-        data = self.f.read(n)
+        try:
+            data = self.f.read(n)
+        except OSError as e:
+            self.failed = e
+            raise
         self.sha.update(data)
         self.size += len(data)
         return data
 
     def write(self, data) -> int:
+        try:
+            written = self.f.write(data)
+        except OSError as e:
+            self.failed = e
+            raise
         self.sha.update(data)
         self.size += len(data)
-        return self.f.write(data)
+        return written
 
     def flush(self) -> None:
         self.f.flush()
@@ -240,14 +256,17 @@ def write_locked(source, dest: Path, recipient: str) -> tuple[str, int]:
     from pyrage import x25519
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.part")
+    reader = _Hashing(source)
     try:
-        reader = _Hashing(source)
         with open(tmp, "wb") as out:
             writer = _Hashing(out)
             try:
                 pyrage.encrypt_io(reader, writer, [x25519.Recipient.from_str(recipient)])
             except pyrage.EncryptError as e:
-                raise OSError(errno.EIO, f"locking failed ({e})") from e
+                if writer.failed is None:
+                    raise OSError(errno.EIO, f"locking failed ({e})") from e
+            if writer.failed is not None:  # the drive's own error (e.g. full), which pyrage may not pass on
+                raise OSError(writer.failed.errno, str(writer.failed))
             out.flush()
             os.fsync(out.fileno())
         check, size = hashlib.sha256(), 0
@@ -262,17 +281,20 @@ def write_locked(source, dest: Path, recipient: str) -> tuple[str, int]:
             raise OSError(errno.EIO, "the copy read back from the drive isn't what was written")
         os.replace(tmp, dest)
         _fsync_dir(dest.parent)
-    except BaseException:
+    except BaseException as e:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+        if reader.failed is not None and not isinstance(e, KeyboardInterrupt):
+            raise SourceError(reader.failed.errno, str(reader.failed)) from e
         raise
     return reader.sha.hexdigest(), reader.size
 
 
 def remove_parts(root: Path) -> int:
-    """Remove hidden ``.part`` files a pulled drive or a power cut left. Returns how many."""
+    """Remove hidden ``.part`` files a pulled drive or a power cut left in ``root`` (a dataset's own folder on the
+    drive: the site's own files elsewhere on it are never touched). Returns how many."""
     gone = 0
     for folder, _, names in os.walk(root):
         for n in names:
@@ -316,49 +338,62 @@ class Writer:
         if root is None:
             return 0
         self.store.set_cursor(DRIVE_SEEN + name, int(self.clock()))
-        if root not in self._cleaned:
-            if gone := remove_parts(root):
-                log.info("Backup drive for %s: %d unfinished cop%s from before removed", name, gone,
-                         "y" if gone == 1 else "ies")
-            self._cleaned.add(root)
         project = self.routing.projects.get(name)
         top = root / safe_name(project.client_id if project and project.client_id else name)
+        if top not in self._cleaned:
+            if top.is_dir() and (gone := remove_parts(top)):
+                log.info("Backup drive for %s: %d unfinished cop%s from before removed", name, gone,
+                         "y" if gone == 1 else "ies")
+            self._cleaned.add(top)
         done = 0
         for study in self.store.studies():
             if study.project != name or study.id <= b.after_study:
                 continue
-            files = [f for f in self.store.files(study.id)
-                     if f.state != "deleted" and f.path and held(f, study, self.settings)]
-            if not files:
+            due = SESSION_DUE + str(study.id)
+            stuck = {fl.file_id for fl in self.store.open_flags(study_id=study.id) if fl.code == MISMATCH}
+            files = [f for f in self.store.files(study.id) if f.state != "deleted" and f.path
+                     and f.id not in stuck and held(f, study, self.settings)]
+            if not files and not self.store.cursor(due):
                 continue
             folder = top / session_folder(study)
-            copied = 0
             for f in files:
                 result = self._one(name, b, study, folder, f)
                 if result is None:
                     return done  # the drive is gone or full: wait for the next round
-                copied += result
-            if copied:
-                self._session_json(b, study, folder)
-                done += copied
+                if result:
+                    self.store.set_cursor(due, 1)
+                    done += 1
+            if self.store.cursor(due) and self._session_json(b, study, folder):
+                self.store.set_cursor(due, 0)
         return done
 
     def _one(self, name: str, b: BackupDataset, study: Study, folder: Path, f: File) -> int | None:
         """1 if backed up, 0 if this file can't be (left for later), None if the drive stopped taking files."""
         rel = file_path(f)
-        if rel is None:
+        root = folder.parents[1]
+        if rel is not None and not self._still_there(root):
+            return None
             self.store.raise_flag("BACKUP_NAME", f"{f.name} can't go on the backup drive under its own name, so it "
                                   "isn't backed up. GRIP has it once it is uploaded.", study_id=study.id,
                                   file_id=f.id, level="flag")
             return 0
         self.store.set_cursor(COPYING, 1)
         try:
-            with open(f.path, "rb") as source:
+            try:
+                source = open(f.path, "rb")
+            except FileNotFoundError:
+                return 0  # deleted meanwhile (let go for space): nothing to copy
+            except OSError as e:
+                raise SourceError(e.errno, str(e)) from e
+            with source:
                 sha, size = write_locked(source, folder / rel, b.recipient)
-        except FileNotFoundError:
-            return 0  # deleted meanwhile (let go for space): nothing to copy
+        except SourceError as e:
+            self.store.raise_flag(UNREADABLE, f"{f.name} can't be read on the Pi, so it isn't on the backup drive "
+                                  "yet. Tried again every round.", study_id=study.id, file_id=f.id, level="flag")
+            log.warning("Backup of %s %s: the Pi's copy can't be read (%s). The rest carry on", _label(f), f.name, e)
+            return 0
         except OSError as e:
-            if not (folder.parents[1] / MARKER).exists():
+            if not self._still_there(root):
                 log.warning("Backup drive for %s was removed while copying. Waiting for it", name)
             elif e.errno == errno.ENOSPC:
                 self.store.set_cursor(DRIVE_FULL + name, int(self.clock()))
@@ -368,17 +403,34 @@ class Writer:
             return None
         finally:
             self.store.set_cursor(COPYING, 0)
-        if f.sha256 is not None and (sha != f.sha256 or (f.size is not None and size != f.size)):
-            log.error("Backup of %s %s: the Pi's copy doesn't match its checksum. Not counted as backed up",
-                      _label(f), f.name)
+        if not self._still_there(root):
+            # Unmounted meanwhile: the copy went to the empty folder on the Pi's own disk. Never counted.
             (folder / rel).unlink(missing_ok=True)
+            log.warning("Backup drive for %s was removed while copying. Waiting for it", name)
+            return None
+        if f.sha256 is not None and (sha != f.sha256 or (f.size is not None and size != f.size)):
+            log.error("Backup of %s %s: the Pi's copy doesn't match its checksum. Not backed up, and not tried "
+                      "again", _label(f), f.name)
+            (folder / rel).unlink(missing_ok=True)
+            self.store.raise_flag(MISMATCH, f"{f.name} on the Pi doesn't match its checksum, so it isn't on the "
+                                  "backup drive. GRIP has the copy it confirmed.", study_id=study.id, file_id=f.id,
+                                  level="flag")
             return 0
+        self.store.clear_flags(UNREADABLE, study_id=study.id, file_id=f.id)
         self.store.backed_up(f.id, self.clock())
         self.store.set_cursor(DRIVE_FULL + name, 0)
         return 1
 
-    def _session_json(self, b: BackupDataset, study: Study, folder: Path) -> None:
+    def _still_there(self, root: Path) -> bool:
+        try:
+            return self.mounted(root) and (root / MARKER).is_file()
+        except OSError:
+            return False
+
+    def _session_json(self, b: BackupDataset, study: Study, folder: Path) -> bool:
         """The session's details, locked like the files: the only place the Patient ID is on the drive."""
+        if study.patient_id is None and (folder / "session.json.age").exists():
+            return True  # archived on the Pi (its Patient ID cleared): the drive's copy keeps it
         files = [f for f in self.store.files(study.id) if f.backed_up_at is not None and file_path(f)]
         series: dict[str, dict] = {}
         for f in files:
@@ -391,11 +443,18 @@ class Writer:
                 "files": [{"path": file_path(f)[:-len(".age")], "kind": "qc" if qc.is_qc_file(f) else f.kind,
                            "size": f.size, "sha256": f.sha256} for f in files]}
         import io
+        if not self._still_there(folder.parents[1]):
+            return False
         try:
             write_locked(io.BytesIO(json.dumps(body, indent=2).encode()), folder / "session.json.age", b.recipient)
+            if not self._still_there(folder.parents[1]):
+                (folder / "session.json.age").unlink(missing_ok=True)
+                return False
         except OSError as e:
-            log.warning("Backup: the session details for study %s weren't written (%s). Written again with its next "
-                        "file", study.study_uid, e)
+            log.warning("Backup: the session details for study %s weren't written (%s). Tried again next round",
+                        study.study_uid, e)
+            return False
+        return True
 
 
 def _label(f: File) -> str:

@@ -266,10 +266,15 @@ def test_a_drive_pulled_mid_copy_leaves_nothing_counted_and_no_part_file(env, dr
     assert env.store.cursor(backup.COPYING) == 0
     monkeypatch.setattr(pyrage, "encrypt_io", real)
     (drive / backup.MARKER).write_text(json.dumps({"datasets": [PROJECT]}))
-    leftover = drive / "x" / ".old.dcm.age.part"
-    leftover.parent.mkdir()
+    top = drive / backup.safe_name(env.routing.projects[PROJECT].client_id or PROJECT)
+    leftover = top / "x" / ".old.dcm.age.part"
+    leftover.parent.mkdir(parents=True)
     leftover.write_bytes(b"from a power cut")
+    sites_own = drive / "site files" / ".draft.docx.part"
+    sites_own.parent.mkdir()
+    sites_own.write_bytes(b"the site's own")
     assert writer(env, drive, settings).run_once() == 1 and not leftover.exists()
+    assert sites_own.read_bytes() == b"the site's own"  # outside Hyperwheel's folder: never touched
 
 
 def test_a_full_drive_says_so_and_the_files_wait(env, drive, monkeypatch):
@@ -313,3 +318,111 @@ def test_locking_streams_and_checks_what_the_drive_holds(tmp_path):
     sha, size = backup.write_locked(io.BytesIO(data), tmp_path / "a" / "f.age", str(identity.to_public()))
     assert size == len(data) and opened(tmp_path / "a" / "f.age", identity) == data
     assert [p.name for p in (tmp_path / "a").iterdir()] == ["f.age"]
+
+
+def test_a_file_the_pi_cant_read_is_flagged_and_the_rest_carry_on(env, drive):
+    study = env.stage_study(n_dicom=2, raw_sizes=())
+    bad, good = env.store.files(study.id)
+    Path(bad.path).chmod(0)
+    try:
+        settings = on(env, key=str(x25519.Identity.generate().to_public()), drives=(UUID,))
+        assert writer(env, drive, settings).run_once() == 1
+    finally:
+        Path(bad.path).chmod(0o644)
+    assert env.store.file(good.id).backed_up_at and env.store.file(bad.id).backed_up_at is None
+    assert [fl.file_id for fl in env.store.open_flags(study_id=study.id) if fl.code == backup.UNREADABLE] == [bad.id]
+    assert writer(env, drive, settings).run_once() == 1  # readable again: copied, and its flag goes
+    assert not [fl for fl in env.store.open_flags(study_id=study.id) if fl.code == backup.UNREADABLE]
+
+
+def test_a_checksum_mismatch_is_flagged_once_and_left_for_the_low_disk_release(env, drive, monkeypatch):
+    study = env.stage_study(n_dicom=0, raw_sizes=(1000,))
+    [f] = env.store.files(study.id)
+    Path(f.path).write_bytes(os.urandom(1000))
+    settings = on(env, key=str(x25519.Identity.generate().to_public()), drives=(UUID,))
+    w = writer(env, drive, settings)
+    assert w.run_once() == 0
+    [flag] = [fl for fl in env.store.open_flags(study_id=study.id) if fl.code == backup.MISMATCH]
+    assert flag.level == "flag" and flag.file_id == f.id
+    calls = []
+    monkeypatch.setattr(backup, "write_locked", lambda *a: calls.append(a))
+    assert w.run_once() == 0 and calls == []  # not tried again
+    assert backup.held(env.store.file(f.id), env.store.study(study.id), settings)  # the low-disk release decides
+
+
+def test_session_details_are_retried_every_round_until_written(env, drive, monkeypatch):
+    identity = x25519.Identity.generate()
+    study = env.stage_study(n_dicom=1, raw_sizes=())
+    settings = on(env, key=str(identity.to_public()), drives=(UUID,))
+    real = backup.write_locked
+
+    def no_details(source, dest, recipient):
+        if dest.name == "session.json.age":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(source, dest, recipient)
+
+    monkeypatch.setattr(backup, "write_locked", no_details)
+    w = writer(env, drive, settings)
+    assert w.run_once() == 1
+    details = drive.glob(f"*/{backup.session_folder(study)}/session.json.age")
+    assert list(details) == [] and env.store.cursor(backup.SESSION_DUE + str(study.id)) == 1
+    monkeypatch.setattr(backup, "write_locked", real)
+    assert w.run_once() == 0  # no file left to copy, and the details are written anyway
+    [path] = drive.glob(f"*/{backup.session_folder(study)}/session.json.age")
+    assert json.loads(opened(path, identity))["patient_id"] == PATIENT_ID
+    assert env.store.cursor(backup.SESSION_DUE + str(study.id)) == 0
+
+
+def test_an_archived_session_keeps_its_patient_id_on_the_drive(env, drive):
+    identity = x25519.Identity.generate()
+    study = env.stage_study(n_dicom=1, raw_sizes=())
+    settings = on(env, key=str(identity.to_public()), drives=(UUID,))
+    writer(env, drive, settings).run_once()
+    env.store.update_study(study.id, patient_id=None)  # archived on the Pi: its patient data cleared
+    env.add_dicom(env.store.study(study.id), "1.2.3.4")  # a late file
+    assert writer(env, drive, settings).run_once() == 1
+    [path] = drive.glob(f"*/{backup.session_folder(study)}/session.json.age")
+    assert json.loads(opened(path, identity))["patient_id"] == PATIENT_ID
+
+
+def test_a_drive_unmounted_mid_copy_never_counts_a_copy_left_on_the_pis_own_disk(env, drive):
+    study = env.stage_study(n_dicom=1, raw_sizes=())
+    answers = iter([True, True, False])  # found, still there before the copy, gone after it
+
+    w = backup.Writer(env.store, env.routing, on(env, key=str(x25519.Identity.generate().to_public()),
+                                                 drives=(UUID,)),
+                      clock=env.clock, drives=drive.parent, mounted=lambda p: next(answers, False))
+    assert w.run_once() == 0
+    assert env.store.files(study.id)[0].backed_up_at is None
+    assert not list(drive.rglob("*.dcm.age"))  # what landed in the empty folder is removed
+
+
+def test_a_full_drive_is_seen_as_full_through_the_real_locking(env, drive, monkeypatch):
+    env.stage_study(n_dicom=1, raw_sizes=(300_000,))
+    real_open = open
+
+    class Full:
+        def __init__(self, f):
+            self.f = f
+
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def __getattr__(self, name):
+            return getattr(self.f, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+
+    def opener(path, mode="r", *a, **kw):
+        f = real_open(path, mode, *a, **kw)
+        return Full(f) if "w" in mode and str(path).endswith(".part") else f
+
+    monkeypatch.setattr(backup, "open", opener, raising=False)
+    settings = on(env, key=str(x25519.Identity.generate().to_public()), drives=(UUID,))
+    assert writer(env, drive, settings).run_once() == 0
+    assert env.store.cursor(backup.DRIVE_FULL + PROJECT) == int(env.clock())
+    assert not list(drive.rglob("*.part"))
