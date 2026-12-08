@@ -738,7 +738,7 @@ def test_the_swoops_enhanced_mr_window_and_frames_are_used():
         def instance_tags(self, iid):
             return tags
 
-    frames, window, bits = qcpage.QcPage._slices(NoOrder(), [oid(1)])
+    frames, window, bits, normal, positions = qcpage.QcPage._slices(NoOrder(), [oid(1)])
     assert frames == [[oid(1), n] for n in range(40)] and window["width"] == 2047.5 and bits == 12
 
 
@@ -767,3 +767,24 @@ def test_forms_from_grip_become_the_exporters_long_csv(tmp_path):
     assert {(r["Session Label"], r["Session Timestamp"], r["Subject Label"], r["Project Label"]) for r in got} == {
         ("2026-12-07_10_15_02", "2026-12-07T10:15:02", "P-1", "site-a-sandbox")}
     assert got[0]["formresponse.id"] == "qc_clinical-qc_20261207_143012.json" and got[0]["session.id"] == "1.2.3"
+
+
+def test_slice_positions_for_linked_scrolling_from_the_swoops_frames_or_each_image():
+    per_frame = [{"PlanePositionSequence": [{"ImagePositionPatient": f"-100\\-100\\{-40 + 4 * n}"}]} for n in range(3)]
+    enhanced = {"SharedFunctionalGroupsSequence": [{"PlaneOrientationSequence": [
+        {"ImageOrientationPatient": "1\\0\\0\\0\\1\\0"}]}], "PerFrameFunctionalGroupsSequence": per_frame}
+    normal, positions = qcpage._geometry(None, None, [[oid(1), n] for n in range(3)], enhanced)
+    assert normal == [0, 0, 1] and positions == [-40, -36, -32]  # along the body, by frame
+
+    class Images:
+        def get_json(self, path):
+            assert path == "/series/series-1/instances"
+            return [{"ID": oid(i), "MainDicomTags": {"ImageOrientationPatient": "0\\1\\0\\0\\0\\-1",
+                                                      "ImagePositionPatient": f"{10 * i}\\0\\0"}} for i in (1, 2)]
+
+    normal, positions = qcpage._geometry(Images(), "series-1", [[oid(2), 0], [oid(1), 0]], {})
+    assert normal == [-1, 0, 0] and positions == [-20, -10]  # a sagittal series, one image per slice
+
+    assert qcpage._geometry(None, None, [[oid(1), 0]], {"ImageOrientationPatient": "bad"}) == (None, None)
+    no_positions = {"ImageOrientationPatient": "1\\0\\0\\0\\1\\0"}
+    assert qcpage._geometry(None, None, [[oid(1), n] for n in range(3)], no_positions) == ([0, 0, 1], None)

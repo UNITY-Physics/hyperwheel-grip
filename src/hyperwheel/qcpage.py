@@ -22,6 +22,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import os
 import re
 import ssl
@@ -188,17 +189,20 @@ class QcPage:
         orthanc = self.orthanc()
         shown = []
         for s in series:
-            slices, window, bits = self._slices(orthanc, s["ids"])
+            slices, window, bits, normal, positions = self._slices(orthanc, s["ids"])
             shown.append({"uid": s["uid"], "number": s["number"], "label": s["label"], "time": s["time"],
-                          "slices": slices, "window": window, "bits": bits})
+                          "slices": slices, "window": window, "bits": bits, "normal": normal,
+                          "positions": positions})
         return {"id": study.id, "when": _when(study.study_date, study.study_time), "patient_id": patient_id,
                 "days_left": qc.days_left(until, self.clock()), "series": shown, "reviews": reviews}
     @staticmethod
-    def _slices(orthanc: OrthancClient, ids: list[str]) -> tuple[list[list], dict, int]:
-        """Frames in slice order (Orthanc's), only of kept images, the series' default window and its bits (for the
-        page's automatic contrast)."""
+    def _slices(orthanc: OrthancClient, ids: list[str]) -> tuple[list[list], dict, int, list | None, list | None]:
+        """Frames in slice order (Orthanc's), only of kept images, the series' default window, its bits (for the
+        page's automatic contrast), and for linked scrolling the direction the slices face and each one's position
+        along it (None where not known)."""
         kept = set(ids)
         frames: list[list] = []
+        parent = None
         try:
             parent = orthanc.get_json(f"/instances/{quote_path(ids[0])}")["ParentSeries"]
             ordered = orthanc.get_json(f"/series/{quote_path(parent)}/ordered-slices")
@@ -218,7 +222,8 @@ class QcPage:
             # as one multi-frame image).
             count = int(_number(tags.get("NumberOfFrames")) or 1) if len(ids) == 1 else 1
             frames = [[i, n] for i in ids for n in range(min(count, 4096))]
-        return frames, _window(tags), int(_number(tags.get("BitsStored")) or 12)
+        normal, positions = _geometry(orthanc, parent, frames, tags)
+        return frames, _window(tags), int(_number(tags.get("BitsStored")) or 12), normal, positions
 
     def frame(self, dataset: str, instance: str, frame: str, wc: str | None, ww: str | None) -> bytes:
         if not _ORTHANC_ID.fullmatch(instance or "") or not (frame or "").isdigit() or int(frame) > 4096:
@@ -435,6 +440,58 @@ def _number(value: object) -> float | None:
         return None
 
 
+def _vector(value: object, n: int) -> list[float] | None:
+    """A DICOM multi-value number ("1\\0\\0") as n floats, or None."""
+    try:
+        parts = [float(x) for x in (value if isinstance(value, list) else str(value).split("\\"))]
+    except (TypeError, ValueError):
+        return None
+    return parts if len(parts) == n and all(math.isfinite(x) for x in parts) else None
+
+
+def _first(tags: dict, group: str, sequence: str, tag: str, index: int = 0) -> object:
+    """``tag`` in an Enhanced MR functional group (the Swoop's): group[index].sequence[0].tag."""
+    try:
+        return tags[group][index][sequence][0][tag]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _geometry(orthanc, parent: str | None, frames: list[list], tags: dict) -> tuple[list | None, list | None]:
+    """The direction the slices face (unit vector, from ImageOrientationPatient) and each slice's position along
+    it (from ImagePositionPatient), for linked scrolling. Never fails: None where it isn't known."""
+    orientation = (_vector(tags.get("ImageOrientationPatient"), 6)
+                   or _vector(_first(tags, "SharedFunctionalGroupsSequence", "PlaneOrientationSequence",
+                                     "ImageOrientationPatient"), 6)
+                   or _vector(_first(tags, "PerFrameFunctionalGroupsSequence", "PlaneOrientationSequence",
+                                     "ImageOrientationPatient"), 6))
+    by_instance: dict[str, list[float] | None] = {}
+    if len({f[0] for f in frames}) > 1 and parent is not None:  # one image per slice: Orthanc's main tags have it
+        try:
+            for item in orthanc.get_json(f"/series/{quote_path(parent)}/instances"):
+                main = item.get("MainDicomTags", {}) if isinstance(item, dict) else {}
+                by_instance[item.get("ID")] = _vector(main.get("ImagePositionPatient"), 3)
+                orientation = orientation or _vector(main.get("ImageOrientationPatient"), 6)
+        except (OrthancError, AttributeError, TypeError, ValueError):
+            pass
+    if orientation is None:
+        return None, None
+    row, col = orientation[:3], orientation[3:]
+    normal = [row[1] * col[2] - row[2] * col[1], row[2] * col[0] - row[0] * col[2], row[0] * col[1] - row[1] * col[0]]
+    length = math.sqrt(sum(x * x for x in normal))
+    if length < 0.5:
+        return None, None
+    normal = [round(x / length, 4) for x in normal]
+    positions: list[float | None] = []
+    for instance, frame in frames:
+        where = by_instance.get(instance) if by_instance else (
+            _vector(_first(tags, "PerFrameFunctionalGroupsSequence", "PlanePositionSequence", "ImagePositionPatient",
+                           frame), 3)
+            or (_vector(tags.get("ImagePositionPatient"), 3) if len(frames) == 1 else None))
+        positions.append(round(sum(a * b for a, b in zip(where, normal)), 3) if where else None)
+    return normal, positions if any(p is not None for p in positions) else None
+
+
 def _window(tags: dict) -> dict:
     """The series' default window: its own (top level, or for Enhanced MR, as the Swoop sends, in its shared or first
     per-frame functional group), else from its pixel range, else from its bits."""
@@ -625,6 +682,8 @@ APP_PAGE = """<!doctype html>
   .pill { border:0; background:rgba(255,255,255,.12); color:#f5f5f7; padding:5px 12px; border-radius:999px;
           cursor:pointer; font-size:13px; }
   .pill.on { background:#f5f5f7; color:#1d1d1f; }
+  .pill:disabled { opacity:.4; cursor:default; }
+  .linknote { color:#a1a1a6; font-size:12px; }
   .gap { width:10px; }
   .views { display:grid; grid-template-columns:minmax(0,1fr); gap:2px; min-height:0; }
   .views.two { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
@@ -805,15 +864,18 @@ class View {
     for (const t of ['pointerup', 'pointercancel', 'pointerleave']) this.screen.addEventListener(t, e => this.up(e));
     this.screen.addEventListener('focus', () => this.onActive(this));
     this.pointers = new Map();
+    this.onMove = null; this.onPick = null;  // linked scrolling (side by side)
   }
+  moved() { if (this.onMove) this.onMove(this, 'view'); }
   pick(i) {
     this.series = this.session.series[i]; this.index = i;
     this.window = Object.assign({}, this.series.window); this.base = Object.assign({}, this.series.window);
     this.zoom = 1; this.panX = 0; this.panY = 0;
     this.slider.max = Math.max(0, this.series.slices.length - 1);
     this.title.textContent = seriesName(this.series);
-    this.clear(); this.go(Math.floor(this.series.slices.length / 2)); this.preload();
+    this.clear(); this.go(Math.floor(this.series.slices.length / 2), true); this.preload();
     this.onActive(this);
+    if (this.onPick) this.onPick(this);
   }
   clear() { for (const u of this.cache.values()) if (typeof u === 'string') URL.revokeObjectURL(u); this.cache.clear(); }
   showWindow() { this.win.textContent = 'W ' + Math.round(this.window.width) + ' · L ' + Math.round(this.window.center); }
@@ -826,9 +888,10 @@ class View {
     this.cache.set(key, p);
     return p;
   }
-  async go(n) {
+  async go(n, quiet) {
     if (!this.series || !this.series.slices.length) return;
     this.slice = Math.max(0, Math.min(this.series.slices.length - 1, n));
+    if (!quiet && this.onMove) this.onMove(this, 'slice');
     this.slider.value = this.slice;
     this.pos.textContent = 'Slice ' + (this.slice + 1) + ' / ' + this.series.slices.length;
     this.showWindow();
@@ -847,7 +910,7 @@ class View {
   setWindow(center, width) {
     this.window = {center, width: Math.max(1, width)};
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => { this.clear(); this.go(this.slice); this.preload(); }, 120);
+    this.timer = setTimeout(() => { this.clear(); this.go(this.slice, true); this.preload(); }, 120);
     this.showWindow();
   }
   async auto() {
@@ -869,11 +932,11 @@ class View {
     const lo = (at(0.01) / 255) * full, hi = ((at(0.99) + 1) / 255) * full;
     this.setWindow((lo + hi) / 2, Math.max(hi - lo, full / 256));
   }
-  zoomBy(k) { this.zoom = Math.max(1, Math.min(8, this.zoom * k)); this.place(); }
+  zoomBy(k) { this.zoom = Math.max(1, Math.min(8, this.zoom * k)); this.place(); this.moved(); }
   reset() {
-    this.zoom = 1; this.panX = 0; this.panY = 0; this.place();
+    this.zoom = 1; this.panX = 0; this.panY = 0; this.place(); this.moved();
     if (this.window.center !== this.base.center || this.window.width !== this.base.width) {
-      this.window = Object.assign({}, this.base); this.clear(); this.go(this.slice); this.preload();
+      this.window = Object.assign({}, this.base); this.clear(); this.go(this.slice, true); this.preload();
     }
   }
   wheel(e) {
@@ -897,14 +960,15 @@ class View {
     this.pointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
     if (this.pointers.size === 2) {
       if (!this.start.dist) { this.start.dist = this.spread(); this.start.zoom = this.zoom; }
-      this.zoom = Math.max(1, Math.min(8, this.start.zoom * this.spread() / this.start.dist)); this.place(); return;
+      this.zoom = Math.max(1, Math.min(8, this.start.zoom * this.spread() / this.start.dist)); this.place(); this.moved();
+      return;
     }
     const dx = e.clientX - this.start.x, dy = e.clientY - this.start.y;
     if (tool === 'contrast') {
       const w = this.start.window, k = Math.max(w.width, 1) / 300;
       this.setWindow(w.center - dy * k, w.width + dx * k);
     } else if (tool === 'move') {
-      this.panX = this.start.panX + dx; this.panY = this.start.panY + dy; this.place();
+      this.panX = this.start.panX + dx; this.panY = this.start.panY + dy; this.place(); this.moved();
     } else {
       this.go(this.start.slice + Math.round(dy / 12));
     }
@@ -1162,7 +1226,63 @@ async function openSession(id, restore) {
     if (current) current.shownSeries(views.map(v => v.index));
   };
   const setActive = v => { active = activeView = v; views.forEach(x => x.el.classList.toggle('active', x === v)); shown(); };
-  views.push(new View(session, setActive));
+  // Linked scrolling: side by side, the other image follows the slice (by position in the body when both series
+  // face the same way, else the same fraction through the stack), zoom and move. Contrast stays each side's own.
+  const link = {on: true, offset: 0};
+  const mode = () => {
+    if (views.length < 2 || !views[0].series || !views[1].series) return null;
+    const [a, b] = views.map(v => v.series);
+    if (a.normal && b.normal) {
+      const dot = a.normal[0] * b.normal[0] + a.normal[1] * b.normal[1] + a.normal[2] * b.normal[2];
+      if (Math.abs(dot) < 0.99) return 'off';  // different planes, e.g. AXI and SAG
+      if (a.positions && b.positions && [...a.positions, ...b.positions].every(p => p !== null)) return 'position';
+    }
+    return 'fraction';
+  };
+  const flip = () => {  // the right side's positions in the left side's direction
+    const [a, b] = views.map(v => v.series);
+    return a.normal[0] * b.normal[0] + a.normal[1] * b.normal[1] + a.normal[2] * b.normal[2] < 0 ? -1 : 1;
+  };
+  const at = (v, i, m) => m === 'position' ? v.series.positions[i] * (v === views[1] ? flip() : 1)
+    : (v.series.slices.length > 1 ? i / (v.series.slices.length - 1) : 0);
+  const nearest = (v, value, m) => {
+    let best = 0;
+    for (let j = 1; j < v.series.slices.length; j++) if (Math.abs(at(v, j, m) - value) < Math.abs(at(v, best, m) - value)) best = j;
+    return best;
+  };
+  const follow = (src, what) => {
+    const m = mode();
+    if (!link.on || !m || m === 'off') return;
+    const dst = views.find(v => v !== src);
+    if (what === 'slice') {
+      const j = nearest(dst, at(src, src.slice, m) + (src === views[0] ? link.offset : -link.offset), m);
+      if (j !== dst.slice) dst.go(j, true);
+    } else {
+      dst.zoom = src.zoom; dst.panX = src.panX; dst.panY = src.panY; dst.place();
+    }
+  };
+  const linkButton = $('button', {type: 'button', class: 'pill on', 'aria-pressed': 'true', hidden: true,
+                                  title: 'Scroll, zoom and move both images together', onclick: () => {
+    link.on = !link.on;
+    const m = mode();
+    if (link.on && m && m !== 'off') link.offset = at(views[1], views[1].slice, m) - at(views[0], views[0].slice, m);
+    linkState();
+  }}, 'Linked');
+  const linkNote = $('span', {class: 'linknote', hidden: true}, 'Different planes, so each scrolls on its own.');
+  const linkState = () => {
+    const m = mode(), pair = views.length === 2;
+    linkButton.hidden = !pair; linkNote.hidden = !(pair && m === 'off');
+    linkButton.disabled = m === 'off';
+    const on = link.on && m !== 'off';
+    linkButton.classList.toggle('on', on); linkButton.setAttribute('aria-pressed', on);
+  };
+  const picked = v => {  // a new series on one side: no offset, and it follows the other side
+    link.offset = 0; linkState();
+    const other = views.find(x => x !== v && x.series);
+    if (other) { follow(other, 'slice'); follow(other, 'view'); }
+  };
+  const makeView = () => { const v = new View(session, setActive); v.onMove = follow; v.onPick = picked; return v; };
+  views.push(makeView());
   const box = $('div', {class: 'views'}, views[0].el);
   const autoButton = $('button', {type: 'button', class: 'pill', title: 'Set the contrast from this slice', hidden: tool !== 'contrast',
                                   onclick: () => (active || views[0]).auto()}, 'Auto');
@@ -1176,18 +1296,20 @@ async function openSession(id, restore) {
       two(); views[1].pick(Math.min(views[0].index + 1, session.series.length - 1));
     } else {
       const v = views.pop(); v.clear(); v.el.remove(); box.classList.remove('two'); compare.classList.remove('on'); setActive(views[0]);
+      linkState();
     }
   }}, 'Side by side');
   const tools = $('div', {class: 'tools'}, seg, autoButton, $('span', {class: 'gap'}),
     $('button', {type: 'button', class: 'icon', title: 'Zoom out', 'aria-label': 'Zoom out', onclick: () => (active || views[0]).zoomBy(1 / 1.25)}, '−'),
     $('button', {type: 'button', class: 'icon', title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => (active || views[0]).zoomBy(1.25)}, '+'),
     $('button', {type: 'button', class: 'pill', onclick: () => (active || views[0]).reset()}, 'Reset'),
-    session.series.length > 1 ? [$('span', {class: 'gap'}), compare] : null);
+    session.series.length > 1 ? [$('span', {class: 'gap'}), compare, linkButton, linkNote] : null);
   const viewer = $('section', {class: 'viewer', 'aria-label': 'Viewer'},
     session.series.length ? [tools, box] : $('div', {class: 'nothing'}, 'No images of this session are kept on the Pi any more.'));
   const two = () => {
     if (views.length === 2) return;
-    const v = new View(session, setActive); views.push(v); box.append(v.el); box.classList.add('two'); compare.classList.add('on');
+    const v = makeView(); views.push(v); box.append(v.el); box.classList.add('two'); compare.classList.add('on');
+    link.on = true; link.offset = 0; linkState();
   };
   const show = i => (active || views[0]).pick(i);
   const sideBySide = (first, repeat) => { two(); views[0].pick(first); views[1].pick(repeat); };
