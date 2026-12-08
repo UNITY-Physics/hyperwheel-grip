@@ -373,6 +373,7 @@ class Writer:
         root = folder.parents[1]
         if rel is not None and not self._still_there(root):
             return None
+        if rel is None:
             self.store.raise_flag("BACKUP_NAME", f"{f.name} can't go on the backup drive under its own name, so it "
                                   "isn't backed up. GRIP has it once it is uploaded.", study_id=study.id,
                                   file_id=f.id, level="flag")

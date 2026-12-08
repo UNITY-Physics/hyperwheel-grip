@@ -426,3 +426,12 @@ def test_a_full_drive_is_seen_as_full_through_the_real_locking(env, drive, monke
     assert writer(env, drive, settings).run_once() == 0
     assert env.store.cursor(backup.DRIVE_FULL + PROJECT) == int(env.clock())
     assert not list(drive.rglob("*.part"))
+
+
+def test_an_rrdf_file_whose_name_cant_go_on_the_drive_is_flagged_and_the_rest_carry_on(env, drive):
+    study = env.stage_study(n_dicom=1, raw_sizes=())
+    odd = env.add_raw(study, "scan:1.h5", 100)
+    settings = on(env, key=str(x25519.Identity.generate().to_public()), drives=(UUID,))
+    assert writer(env, drive, settings).run_once() == 1  # the DICOM file
+    assert env.store.file(odd).backed_up_at is None
+    assert [fl.file_id for fl in env.store.open_flags(study_id=study.id) if fl.code == "BACKUP_NAME"] == [odd]
