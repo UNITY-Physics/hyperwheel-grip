@@ -159,8 +159,11 @@ class Uploader:
     def finish_confirmed(self) -> None:
         """Delete every file GRIP has confirmed but that is still on disk (after a power cut, or once the backup
         has it)."""
+        studies: dict[int, Study] = {}  # looked up once a round: many files may wait for the backup
         for f in self.store.files(states=("confirmed",)):
-            self._delete_local(f)
+            if f.study_id is not None and f.study_id not in studies:
+                studies[f.study_id] = self.store.study(f.study_id)
+            self._delete_local(f, studies.get(f.study_id))
 
     def retry_refused(self) -> None:
         """Files GRIP refused at least a day ago go back in line to be tried again. Their flags stay until GRIP
@@ -668,13 +671,14 @@ class Uploader:
         self._report.refused += 1
         log.error("%s %s: %s. File kept", _label(f), _ident(f), detail)
 
-    def _delete_local(self, f: File) -> None:
+    def _delete_local(self, f: File, study: Study | None = None) -> None:
         """Delete a confirmed file once every hold on it is released: the staged copy, then Orthanc's copy, then
         mark it deleted. The one place a file leaves the Pi. A file the backup still needs stays confirmed, and
         ``finish_confirmed`` looks at it again every round."""
         if f.state != "confirmed":
             raise AssertionError("only a file GRIP has confirmed may be deleted")
-        study = self.store.study(f.study_id) if f.study_id is not None else None
+        if study is None and f.study_id is not None:
+            study = self.store.study(f.study_id)
         if backup.held(f, study, self.backup):
             return
         try:

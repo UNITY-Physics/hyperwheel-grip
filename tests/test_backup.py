@@ -1,17 +1,27 @@
-"""Local backup: the settings, the backup's hold on deleting, and letting go when the disk is nearly full."""
+"""Local backup: the settings, the hold on deleting, letting go when the disk is nearly full, and the copy to the
+drive."""
 
 from __future__ import annotations
 
+import errno
+import io
+import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
-from conftest import PROJECT
-from hyperwheel import backup
+import pyrage
+import pytest
+from pyrage import x25519
+
+from conftest import PATIENT_ID, PROJECT
+from hyperwheel import backup, service
 
 KEY = "age1" + "q" * 58
 
 
-def on(env, since: float | None = None) -> dict:
-    return {PROJECT: backup.BackupDataset(KEY, env.clock() - 1 if since is None else since)}
+def on(env, after_study: int = 0, key: str = KEY, drives: tuple[str, ...] = ()) -> dict:
+    return {PROJECT: backup.BackupDataset(key, after_study, drives)}
 
 
 def uploader(env, settings, qc_projects=frozenset()):
@@ -35,10 +45,11 @@ def back_up_all(env, study) -> None:
 def test_settings_are_read_without_ever_failing(tmp_path):
     path = tmp_path / "backup.toml"
     assert backup.load_settings(path) == {}
-    path.write_text(f'[datasets.a]\nrecipient = "{KEY}"\nsince = 1765180000\n'
-                    '[datasets.b]\nrecipient = "not a key"\nsince = 1\n'
-                    f'[datasets.c]\nrecipient = "{KEY}"\nsince = true\n')
-    assert backup.load_settings(path) == {"a": backup.BackupDataset(KEY, 1765180000.0)}
+    path.write_text(f'[datasets.a]\nrecipient = "{KEY}"\nafter_study = 41\ndrives = ["1A2B-3C4D"]\n'
+                    '[datasets.b]\nrecipient = "not a key"\nafter_study = 1\n'
+                    f'[datasets.c]\nrecipient = "{KEY}"\nafter_study = true\n'
+                    f'[datasets.d]\nrecipient = "{KEY}"\nafter_study = 1\ndrives = ["../etc"]\n')
+    assert backup.load_settings(path) == {"a": backup.BackupDataset(KEY, 41, ("1A2B-3C4D",))}
     path.write_text("[datasets\n")
     assert backup.load_settings(path) == {}
 
@@ -90,7 +101,7 @@ def test_qc_keeps_orthancs_copy_once_grip_and_the_backup_have_released_it(env):
 
 def test_sessions_from_before_backup_was_on_and_other_datasets_are_not_held(env):
     study = env.stage_study(n_dicom=1, raw_sizes=())
-    uploader(env, on(env, since=env.clock() + 1)).run_once()
+    uploader(env, on(env, after_study=study.id)).run_once()
     assert states(env, study) == ["deleted"]
     other = env.stage_study(n_dicom=1, raw_sizes=())
     uploader(env, {"another": backup.BackupDataset(KEY, 0)}).run_once()
@@ -104,7 +115,7 @@ def test_a_nearly_full_disk_lets_go_of_the_oldest_session_first_and_flags_it(env
     first = env.stage_study(n_dicom=2, raw_sizes=())
     env.advance(60)
     second = env.stage_study(n_dicom=1, raw_sizes=())
-    settings = on(env, since=0)
+    settings = on(env)
     up = uploader(env, settings)
     up.run_once()
 
@@ -114,7 +125,7 @@ def test_a_nearly_full_disk_lets_go_of_the_oldest_session_first_and_flags_it(env
     assert let_go(50.0) == 0
     assert let_go(5.0) == 2 and {f.state for f in env.store.files(first.id)} == {"confirmed"}
     [flag] = [fl for fl in env.store.open_flags(study_id=first.id) if fl.code == backup.SKIPPED]
-    assert flag.level == "alert" and "Get them from GRIP" in flag.detail
+    assert flag.level == "flag" and "GRIP has the session" in flag.detail  # nothing an operator can do
     assert let_go(5.0) == 0  # waits until those are deleted, then looks at the space again
     up.run_once()
     assert states(env, first) == ["deleted", "deleted"] and states(env, second) == ["confirmed"]
@@ -130,7 +141,7 @@ def test_a_session_whose_delete_keeps_failing_doesnt_stop_the_next_being_let_go(
     first = env.stage_study(n_dicom=1, raw_sizes=())
     env.advance(60)
     second = env.stage_study(n_dicom=1, raw_sizes=())
-    settings = on(env, since=0)
+    settings = on(env)
     uploader(env, settings).run_once()
     low = dict(free_gb=lambda: 5.0, warn_free_gb=10)
     assert backup.let_go_when_low(env.store, settings, now=env.clock(), **low) == 1  # first: never deleted
@@ -142,3 +153,163 @@ def test_a_session_whose_delete_keeps_failing_doesnt_stop_the_next_being_let_go(
 def test_nothing_is_let_go_without_backup_settings(env):
     env.stage_study(n_dicom=1, raw_sizes=())
     assert backup.let_go_when_low(env.store, {}, free_gb=lambda: 0.0, warn_free_gb=10, now=env.clock()) == 0
+
+
+def test_held_by_arrival_order_even_with_the_clock_wrong(env):
+    before = env.stage_study(n_dicom=1, raw_sizes=())
+    settings = on(env, after_study=before.id)
+    env.now[0] = 1_000_000_000.0  # booted offline: the clock is years behind
+    later = env.stage_study(n_dicom=1, raw_sizes=())
+    uploader(env, settings).run_once()
+    assert states(env, before) == ["deleted"] and states(env, later) == ["confirmed"]
+
+
+def test_the_service_hands_its_backup_settings_to_the_uploader_and_frees_space_before_qc_copies(env, monkeypatch):
+    settings = on(env)
+    svc = service.Service(env.site, env.routing, orthanc=lambda: env.orthanc, keys=env.keys, clock=env.clock,
+                          synced=lambda: True, qc_settings={}, backup_settings=settings)
+    up = svc.make_uploader(env.store)
+    assert up.backup is settings
+    study = env.stage_study(n_dicom=1, raw_sizes=())
+    up.run_once()
+    env.store.keep_for_qc("qc-copy", study.id, "1.2.3", env.clock() + 86400)
+    monkeypatch.setattr(service.shutil, "disk_usage", lambda p: SimpleNamespace(free=1024 ** 3))  # 1 GB free
+    order = []
+    monkeypatch.setattr(svc, "file_qc_forms", lambda *a: order.append("forms"))
+    real_let_go, real_clean = svc.let_go_for_space, svc.clean_qc_copies
+    monkeypatch.setattr(svc, "let_go_for_space", lambda *a: (order.append("backup"), real_let_go(*a)))
+    monkeypatch.setattr(svc, "clean_qc_copies", lambda *a: (order.append("qc"), real_clean(*a)))
+    organiser = SimpleNamespace(follow=lambda: None, orthanc=env.orthanc, housekeeping=lambda: None)
+    svc.local_round(env.store, organiser, SimpleNamespace(pull_once=lambda: None))
+    assert order[:2] == ["backup", "qc"]
+    assert all(f.backup_skipped_at for f in env.store.files(study.id))  # the waiting session went first
+    assert env.store.qc_copy("qc-copy") is not None  # the QC copy stays while that is being deleted
+    up.run_once()
+    svc.local_round(env.store, organiser, SimpleNamespace(pull_once=lambda: None))
+    assert env.store.qc_copy("qc-copy") is None  # nothing left to let go: then the QC copies
+
+
+# ---- the copy to the drive ----------------------------------------------------------------------------------------
+
+
+UUID = "1A2B-3C4D"
+
+
+@pytest.fixture
+def drive(tmp_path):
+    root = tmp_path / "drives" / UUID
+    root.mkdir(parents=True)
+    (root / backup.MARKER).write_text(json.dumps({"datasets": [PROJECT]}))
+    return root
+
+
+def writer(env, drive, settings):
+    return backup.Writer(env.store, env.routing, settings, clock=env.clock, drives=drive.parent,
+                         mounted=lambda p: p.is_dir())
+
+
+def opened(path: Path, identity) -> bytes:
+    return pyrage.decrypt(path.read_bytes(), [identity])
+
+
+def test_every_file_is_locked_to_the_drive_and_opens_only_with_its_key(env, drive):
+    identity = x25519.Identity.generate()
+    study = env.stage_study(n_dicom=2, raw_sizes=(1000,))
+    settings = on(env, key=str(identity.to_public()), drives=(UUID,))
+    assert writer(env, drive, settings).run_once() == 3
+    files = env.store.files(study.id)
+    assert all(f.backed_up_at == env.clock() for f in files)
+    session = next(drive.glob(f"*/{backup.session_folder(study)}"))
+    assert session.parent.name == backup.safe_name(env.routing.projects[PROJECT].client_id or PROJECT)
+    for f in files:
+        locked = session / backup.file_path(f)
+        assert opened(locked, identity) == Path(f.path).read_bytes()
+        with pytest.raises(pyrage.DecryptError):
+            opened(locked, x25519.Identity.generate())
+    raw = next(f for f in files if f.kind == "rrdf")
+    assert (session / "RRDF" / f"{raw.name}.age").exists()  # an RRDF file keeps its own name
+    details = json.loads(opened(session / "session.json.age", identity))
+    assert details["patient_id"] == PATIENT_ID and details["study_instance_uid"] == study.study_uid
+    assert {d["sha256"] for d in details["files"]} == {f.sha256 for f in files}
+    names = [str(p.relative_to(drive)) for p in drive.rglob("*")]
+    assert not any(PATIENT_ID in n for n in names) and not any(n.endswith(".part") for n in names)
+    assert writer(env, drive, settings).run_once() == 0  # never copied twice
+    uploader(env, settings).run_once()
+    assert states(env, study) == ["deleted"] * 3  # GRIP and the backup have them: they go
+
+
+def test_no_drive_an_unregistered_one_or_one_for_another_dataset_takes_nothing(env, drive):
+    study = env.stage_study(n_dicom=1, raw_sizes=())
+    assert writer(env, drive, on(env, drives=("FFFF-0000",))).run_once() == 0  # not registered for it
+    assert backup.Writer(env.store, env.routing, on(env, drives=(UUID,)), clock=env.clock, drives=drive.parent,
+                         mounted=lambda p: False).run_once() == 0  # not mounted
+    (drive / backup.MARKER).write_text(json.dumps({"datasets": ["another"]}))
+    assert writer(env, drive, on(env, drives=(UUID,))).run_once() == 0  # its marker names another dataset
+    assert all(f.backed_up_at is None for f in env.store.files(study.id))
+    assert [p.name for p in drive.iterdir()] == [backup.MARKER]
+
+
+def test_a_drive_pulled_mid_copy_leaves_nothing_counted_and_no_part_file(env, drive, monkeypatch):
+    study = env.stage_study(n_dicom=1, raw_sizes=())
+    real = pyrage.encrypt_io
+
+    def pulled(source, out, recipients):
+        out.write(b"age-encryption.org/v1\nhalf")
+        (drive / backup.MARKER).unlink()
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(pyrage, "encrypt_io", pulled)
+    settings = on(env, key=str(x25519.Identity.generate().to_public()), drives=(UUID,))
+    assert writer(env, drive, settings).run_once() == 0
+    assert env.store.files(study.id)[0].backed_up_at is None
+    assert not [p for p in drive.rglob("*") if p.is_file()]  # no .part, nothing under its real name
+    assert env.store.cursor(backup.COPYING) == 0
+    monkeypatch.setattr(pyrage, "encrypt_io", real)
+    (drive / backup.MARKER).write_text(json.dumps({"datasets": [PROJECT]}))
+    leftover = drive / "x" / ".old.dcm.age.part"
+    leftover.parent.mkdir()
+    leftover.write_bytes(b"from a power cut")
+    assert writer(env, drive, settings).run_once() == 1 and not leftover.exists()
+
+
+def test_a_full_drive_says_so_and_the_files_wait(env, drive, monkeypatch):
+    env.stage_study(n_dicom=2, raw_sizes=())
+
+    def full(source, out, recipients):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(pyrage, "encrypt_io", full)
+    settings = on(env, key=str(x25519.Identity.generate().to_public()), drives=(UUID,))
+    assert writer(env, drive, settings).run_once() == 0
+    assert env.store.cursor(backup.DRIVE_FULL + PROJECT) == int(env.clock())
+    assert env.store.cursor(backup.DRIVE_SEEN + PROJECT) == int(env.clock())
+
+
+def test_a_copy_on_the_pi_that_doesnt_match_its_checksum_isnt_counted(env, drive):
+    study = env.stage_study(n_dicom=0, raw_sizes=(1000,))
+    [f] = env.store.files(study.id)
+    Path(f.path).write_bytes(os.urandom(1000))  # changed on the Pi's disk since it was pulled
+    settings = on(env, key=str(x25519.Identity.generate().to_public()), drives=(UUID,))
+    assert writer(env, drive, settings).run_once() == 0
+    assert env.store.file(f.id).backed_up_at is None and not list(drive.rglob("*.h5.age"))
+
+
+def test_names_are_made_safe_for_exfat_but_rrdf_names_never_change():
+    assert backup.safe_name('3 T2 (AXI) a/b: c*d?"e<f>g|h. ') == "3 T2 (AXI) a_b_ c_d__e_f_g_h"
+    assert backup.safe_name("...") == "_"
+    rrdf = SimpleNamespace(kind="rrdf", name="fse_t2_rrdf_20261027_134000.h5", scanner_folder="rrdf_x")
+    assert backup.file_path(rrdf) == "RRDF/fse_t2_rrdf_20261027_134000.h5.age"
+    assert backup.file_path(SimpleNamespace(kind="rrdf", name="a:b.h5", scanner_folder="rrdf_x")) is None
+    form = SimpleNamespace(kind="rrdf", name="qc_clinical-qc_20261208_101010.json", scanner_folder=None)
+    assert backup.file_path(form) == "QC/qc_clinical-qc_20261208_101010.json.age"
+    dicom = SimpleNamespace(kind="dicom", name="x.dcm", sop_uid="1.2.3", series_number="4",
+                            series_description="T2 (COR, Fast)")
+    assert backup.file_path(dicom) == "DICOM/4 T2 (COR, Fast)/1.2.3.dcm.age"
+
+
+def test_locking_streams_and_checks_what_the_drive_holds(tmp_path):
+    identity = x25519.Identity.generate()
+    data = os.urandom(3 * 1024 * 1024 + 5)
+    sha, size = backup.write_locked(io.BytesIO(data), tmp_path / "a" / "f.age", str(identity.to_public()))
+    assert size == len(data) and opened(tmp_path / "a" / "f.age", identity) == data
+    assert [p.name for p in (tmp_path / "a").iterdir()] == ["f.age"]
