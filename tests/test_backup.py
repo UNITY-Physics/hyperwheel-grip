@@ -126,6 +126,19 @@ def test_a_nearly_full_disk_lets_go_of_the_oldest_session_first_and_flags_it(env
     assert let_go(5.0) == 0 and states(env, waiting) == ["staged"]  # only files GRIP has
 
 
+def test_a_session_whose_delete_keeps_failing_doesnt_stop_the_next_being_let_go(env):
+    first = env.stage_study(n_dicom=1, raw_sizes=())
+    env.advance(60)
+    second = env.stage_study(n_dicom=1, raw_sizes=())
+    settings = on(env, since=0)
+    uploader(env, settings).run_once()
+    low = dict(free_gb=lambda: 5.0, warn_free_gb=10)
+    assert backup.let_go_when_low(env.store, settings, now=env.clock(), **low) == 1  # first: never deleted
+    assert backup.let_go_when_low(env.store, settings, now=env.clock() + 60, **low) == 0
+    assert backup.let_go_when_low(env.store, settings, now=env.clock() + backup.LET_GO_WAIT_S, **low) == 1
+    assert all(f.backup_skipped_at for s in (first, second) for f in env.store.files(s.id))
+
+
 def test_nothing_is_let_go_without_backup_settings(env):
     env.stage_study(n_dicom=1, raw_sizes=())
     assert backup.let_go_when_low(env.store, {}, free_gb=lambda: 0.0, warn_free_gb=10, now=env.clock()) == 0

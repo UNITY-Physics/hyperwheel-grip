@@ -27,6 +27,7 @@ SETTINGS = ETC / "backup.toml"
 # An age public key (age-encryption.org): "age1" and 58 Bech32 characters.
 RECIPIENT = re.compile(r"age1[02-9ac-hj-np-z]{58}")
 SKIPPED = "BACKUP_SKIPPED"
+LET_GO_WAIT_S = 300  # how long a session let go may take to be deleted before the next one is let go too
 
 
 @dataclass(frozen=True)
@@ -69,12 +70,13 @@ def held(f: File, study: Study | None, settings: dict[str, BackupDataset]) -> bo
 def let_go_when_low(store: Store, settings: dict[str, BackupDataset], *, free_gb: Callable[[], float],
                     warn_free_gb: float, now: float) -> int:
     """While the disk is under the warning level, let the oldest session's files that GRIP has go without the
-    backup. One session at a time, and only once the last one let go has been deleted, so the Pi never lets go
-    of more than it needs. Returns how many files were let go."""
+    backup. One session at a time, once the last one let go has been deleted (or after LET_GO_WAIT_S, so a delete
+    that keeps failing never stops the rest), so the Pi never lets go of more than it needs. Returns how many
+    files were let go."""
     if not settings:
         return 0
     confirmed = store.files(states=("confirmed",))
-    if any(f.backup_skipped_at is not None for f in confirmed):
+    if any(f.backup_skipped_at is not None and now - f.backup_skipped_at < LET_GO_WAIT_S for f in confirmed):
         return 0  # still being deleted: look at the space again after that
     studies: dict[int, Study] = {}
     waiting: list[File] = []
