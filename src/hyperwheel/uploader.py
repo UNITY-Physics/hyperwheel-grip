@@ -62,7 +62,7 @@ from pathlib import Path
 
 import requests
 
-from . import reach, speed
+from . import backup, reach, speed
 from .release import sha256_file
 from .config import Project, Routing, SiteConfig
 from .grip import (AuthFailed, GripApi, Http, KeyRejected, Refused, Stored, TokenManager, Transient, stored_instance,
@@ -112,10 +112,12 @@ class Uploader:
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time,
                  monotonic: Callable[[], float] = time.monotonic, rng: Callable[[], float] = random.random,
                  extra_headers: Callable[[str, str, int], dict[str, str]] | None = None,
-                 qc_projects: frozenset[str] = frozenset()):
+                 qc_projects: frozenset[str] = frozenset(), backup_settings: dict | None = None):
         self.store = store
         # Datasets with visual QC: Orthanc keeps their DICOM for qc.KEEP_DAYS once GRIP has it.
         self.qc_projects = qc_projects
+        # Datasets with backup on: their files stay on the Pi until the backup drive has them too.
+        self.backup = backup_settings or {}
         self.site = site
         self.settings = site.upload
         self.routing = routing
@@ -155,7 +157,8 @@ class Uploader:
         return self._report
 
     def finish_confirmed(self) -> None:
-        """Delete every file GRIP has confirmed but that is still on disk (e.g. after a power cut)."""
+        """Delete every file GRIP has confirmed but that is still on disk (after a power cut, or once the backup
+        has it)."""
         for f in self.store.files(states=("confirmed",)):
             self._delete_local(f)
 
@@ -666,14 +669,18 @@ class Uploader:
         log.error("%s %s: %s. File kept", _label(f), _ident(f), detail)
 
     def _delete_local(self, f: File) -> None:
-        """Delete a confirmed file: the staged copy, then Orthanc's copy, then mark it deleted."""
+        """Delete a confirmed file once every hold on it is released: the staged copy, then Orthanc's copy, then
+        mark it deleted. The one place a file leaves the Pi. A file the backup still needs stays confirmed, and
+        ``finish_confirmed`` looks at it again every round."""
         if f.state != "confirmed":
             raise AssertionError("only a file GRIP has confirmed may be deleted")
+        study = self.store.study(f.study_id) if f.study_id is not None else None
+        if backup.held(f, study, self.backup):
+            return
         try:
             if f.path:
                 Path(f.path).unlink(missing_ok=True)
             if f.kind == "dicom" and f.orthanc_instance_id:
-                study = self.store.study(f.study_id) if f.study_id is not None else None
                 if study is not None and study.project in self.qc_projects:
                     self.store.keep_for_qc(f.orthanc_instance_id, study.id, f.series_uid,
                                            self.clock() + qc.KEEP_DAYS * 86400)

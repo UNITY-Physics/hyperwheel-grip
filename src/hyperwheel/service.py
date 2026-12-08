@@ -21,7 +21,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import qc, reach
+from . import backup, qc, reach
 from .config import Routing, SiteConfig
 from .dashboard import HEARTBEAT, clock_synced
 from .keys import KeyMissing, KeyStore, read_secret_json
@@ -56,7 +56,8 @@ class Service:
                  scanner_probe: Callable[[SiteConfig], int | None] = reach.scanner_state,
                  internet_probe: Callable[[Routing], bool | None] = reach.internet_state,
                  local_every_s: float = 15.0, upload_every_s: float = 30.0, housekeeping_every_s: float = 600.0,
-                 qc_settings: dict | None = None, qc_inbox: Path | None = None, **uploader_options):
+                 qc_settings: dict | None = None, qc_inbox: Path | None = None, backup_settings: dict | None = None,
+                 **uploader_options):
         self.site, self.routing, self.clock, self.synced = site, routing, clock, synced
         self.scanner_probe, self.internet_probe = scanner_probe, internet_probe
         self.orthanc_factory = orthanc or self._orthanc
@@ -67,6 +68,7 @@ class Service:
         self.uploader_options = uploader_options
         self.qc = qc.load_settings() if qc_settings is None else qc_settings
         self.qc_inbox = qc.INBOX if qc_inbox is None else qc_inbox
+        self.backup = backup.load_settings() if backup_settings is None else backup_settings
         self.stop = threading.Event()
         self.failed = False
         self._last_housekeeping = 0.0
@@ -93,6 +95,7 @@ class Service:
         reach.record_scanner(store, self.scanner_probe(self.site), self.clock())
         organiser.follow()
         self.clean_qc_copies(store, organiser)
+        self.let_go_for_space(store)
         self.file_qc_forms(store, organiser)
         puller.pull_once()
         if self.clock() - self._last_housekeeping >= self.housekeeping_every_s:
@@ -108,6 +111,16 @@ class Service:
                             free_gb=lambda: shutil.disk_usage(disk).free / 1024 ** 3)
         except Exception:
             log.exception("QC copies: clean-up failed this round. Tried again next round")
+
+    def let_go_for_space(self, store: Store) -> None:
+        """Disk nearly full even after the QC copies: files GRIP has stop waiting for the backup. Never stops the
+        round."""
+        try:
+            disk = self.site.staging_dir if self.site.staging_dir.exists() else Path("/")
+            backup.let_go_when_low(store, self.backup, now=self.clock(), warn_free_gb=self.site.disk.warn_free_gb,
+                                   free_gb=lambda: shutil.disk_usage(disk).free / 1024 ** 3)
+        except Exception:
+            log.exception("Backup: freeing space failed this round. Tried again next round")
 
     def file_qc_forms(self, store: Store, organiser: Organiser) -> None:
         """Finished forms from the QC page's inbox, filed with their sessions for GRIP. Never stops the round."""
@@ -144,7 +157,7 @@ class Service:
     def _upload_loop(self) -> None:
         store = Store(self.site.state_db, clock=self.clock)
         uploader = Uploader(store, self.site, self.routing, self.keys, self.orthanc_factory(), clock=self.clock,
-                            qc_projects=frozenset(self.qc), **self.uploader_options)
+                            qc_projects=frozenset(self.qc), backup_settings=self.backup, **self.uploader_options)
         self._loop("upload", self.upload_every_s, lambda: self.upload_round(uploader))
         store.close()
 

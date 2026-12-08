@@ -211,6 +211,11 @@ _SCHEMA = [
                              series_uid TEXT, reviewer TEXT NOT NULL, submitted_at REAL NOT NULL,
                              inbox_name TEXT UNIQUE)
     """,
+    # version 6: local backup. When the backup drive took a file, or when the Pi let it go without (disk nearly full)
+    """
+    ALTER TABLE files ADD COLUMN backed_up_at REAL;
+    ALTER TABLE files ADD COLUMN backup_skipped_at REAL
+    """,
 ]
 
 
@@ -279,6 +284,8 @@ class File:
     acquisition_time: str | None = None
     image_type: str | None = None
     series_number: str | None = None
+    backed_up_at: float | None = None
+    backup_skipped_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -515,6 +522,17 @@ class Store:
             sets = ["updated_at = ?", *(f"{k} = ?" for k in fields)]
             db.execute(f"UPDATE files SET {', '.join(sets)} WHERE id = ?", [self.clock(), *fields.values(), file_id])
             return self._file(db, file_id)
+
+    def backed_up(self, file_id: int, at: float) -> None:
+        """The backup drive has this file, checked. Leaves updated_at alone: the upload's own timers use it."""
+        with self.transaction() as db:
+            db.execute("UPDATE files SET backed_up_at = ? WHERE id = ?", (at, file_id))
+
+    def skip_backup(self, file_ids: Iterable[int], at: float) -> None:
+        """The Pi needed the space: these files may go without the backup having them (GRIP has them)."""
+        with self.transaction() as db:
+            db.executemany("UPDATE files SET backup_skipped_at = ? WHERE id = ? AND backed_up_at IS NULL",
+                           [(at, i) for i in file_ids])
 
     def update_descriptive(self, file_id: int, **fields) -> File:
         """Change what is known about a file (series, Orthanc ID...), never its state."""
