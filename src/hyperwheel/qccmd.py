@@ -1,4 +1,7 @@
 """``hyperwheel qc setup``: turn visual QC on or off for a dataset, pick its form, and set its QC password.
+``hyperwheel qc reviewers add|remove|list [dataset]``: the reviewers a dataset's QC page offers by name.
+``hyperwheel qc report [dataset]``: every QC form sent for a dataset, as the form parser's CSV, on the screen
+(``> file.csv`` saves it).
 
 Runs as root (data managers type it without sudo, see ``cli``). The form is one of the files in
 ``/etc/hyperwheel/qc-forms/``, with one form per session or one per series. The password is typed twice, hidden,
@@ -16,9 +19,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import passwords, qc
+from . import passwords, qc, qccsv
 from .config import Routing, SiteConfig, load_routing
-from .datasetscmd import QC_PAGE, ROUTING, Cancelled, Console, restart_service
+from .datasetscmd import QC_PAGE, ROUTING, Cancelled, Console, erased, restart_service
 from .installer import write_durably
 from .viewer import SystemHashes
 
@@ -157,8 +160,138 @@ class QcSetup:
         return 0
 
 
+USAGE = """Usage:
+  hyperwheel qc setup
+  hyperwheel qc reviewers list [dataset]
+  hyperwheel qc reviewers add [dataset]
+  hyperwheel qc reviewers remove [dataset]
+  hyperwheel qc report [dataset]"""
+
+
+@dataclass
+class Reviewers:
+    """A dataset's reviewers: the names its QC page offers, each with an optional email that goes with the forms."""
+    site: SiteConfig
+    routing_path: Path = ROUTING
+    settings_path: Path = qc.SETTINGS
+    reviewers_path: Path = qc.REVIEWERS
+    console: Console = field(default_factory=Console)
+    restart: Callable[[], None] = lambda: subprocess.run(["systemctl", "try-restart", QC_PAGE], capture_output=True)
+    is_root: Callable[[], bool] = lambda: os.geteuid() == 0
+
+    def _dataset(self, given: str | None) -> tuple[str, str] | None:
+        """The dataset with QC on that ``given`` names (its name on the Pi or its GRIP client ID), or the one picked."""
+        routing = load_routing(self.routing_path, grip=self.site.grip, test_mode=self.site.test_mode)
+        on = [n for n in routing.projects if n in qc.load_settings(self.settings_path)]
+        c = self.console
+        if not on:
+            c.say("No dataset on this Pi has QC on. To turn it on, type: hyperwheel qc setup")
+            return None
+        if given is not None:
+            for n in on:
+                if given in (n, routing.projects[n].client_id):
+                    return n, routing.projects[n].label
+            c.say(f"No dataset with QC on this Pi is called {given!r}. These have QC on:")
+            for n in on:
+                c.say(f"  {routing.projects[n].client_id or n}")
+            return None
+        if len(on) == 1:
+            return on[0], routing.projects[on[0]].label
+        setup = QcSetup(self.site, self.routing_path, console=c)
+        n = on[setup._choose("Which dataset", [routing.projects[n].label for n in on])]
+        return n, routing.projects[n].label
+
+    def _save(self, everyone: dict[str, list[qc.Reviewer]]) -> None:
+        self.reviewers_path.parent.mkdir(parents=True, exist_ok=True)
+        write_durably(self.reviewers_path, qc.reviewers_text(everyone), 0o600)
+        self.restart()
+
+    def run(self, action: str, given: str | None) -> int:
+        c = self.console
+        if not self.is_root():
+            c.say(f"'hyperwheel qc reviewers {action}' needs administrator rights. Run it as root.")
+            return 2
+        try:
+            picked = self._dataset(given)
+            if picked is None:
+                return 1
+            name, label = picked
+            everyone = qc.load_reviewers(self.reviewers_path)
+            people = everyone.get(name, [])
+            if action == "list":
+                if not people:
+                    c.say(f"{label} has no reviewers yet, so its QC page asks reviewers to type their name.")
+                    c.say("To add one, type: hyperwheel qc reviewers add")
+                for r in people:
+                    c.say(f"  {r.name}" + (f"  <{r.email}>" if r.email else ""))
+                return 0
+            if action == "add":
+                who = " ".join(c.ask("Reviewer's name, as it should appear on the QC forms: ").split())
+                if not qc.good_name(who):
+                    c.say(f"Use 1 to {qc.MAX_REVIEWER} letters, digits, spaces or punctuation. Nothing was changed.")
+                    return 1
+                if any(r.name == who for r in people):
+                    c.say(f"{who} is already a reviewer of {label}. Nothing was changed.")
+                    return 1
+                email = c.ask("Their email, or Enter to leave it out: ").strip() or None
+                if email is not None and not qc.good_email(email):
+                    c.say("That isn't an email address. Nothing was changed.")
+                    return 1
+                everyone[name] = [*people, qc.Reviewer(who, email)]
+                self._save(everyone)
+                c.say(f"Saved. {who} is a reviewer of {label}. The QC page restarted, so reviewers sign in again.")
+                return 0
+            if not people:
+                c.say(f"{label} has no reviewers to remove.")
+                return 1
+            setup = QcSetup(self.site, self.routing_path, console=c)
+            gone = people[setup._choose("Which reviewer to remove", [
+                r.name + (f" <{r.email}>" if r.email else "") for r in people])]
+            everyone[name] = [r for r in people if r is not gone]
+            self._save(everyone)
+            c.say(f"Removed {gone.name} from {label}'s reviewers. Forms they sent are kept. The QC page restarted, "
+                  "so reviewers sign in again.")
+            return 0
+        except (Cancelled, EOFError, KeyboardInterrupt):
+            c.say("")
+            c.say("Stopped. Nothing was changed.")
+            return 1
+
+
+def report(site: SiteConfig, given: str | None, routing_path: Path = ROUTING, settings_path: Path = qc.SETTINGS,
+           out=None) -> int:
+    """The dataset's QC report on the screen, nothing else, so ``> file.csv`` saves just the CSV."""
+    import sys
+    from .state import Store
+    out = out or sys.stdout
+    # Questions and messages go to the screen (stderr), never into the saved file.
+    screen = Console(say=lambda text: print(text, file=sys.stderr),
+                     ask=lambda prompt: (print(prompt, end="", file=sys.stderr, flush=True), erased(input()))[1])
+    try:
+        picked = Reviewers(site, routing_path, settings_path=settings_path, console=screen)._dataset(given)
+    except (Cancelled, EOFError, KeyboardInterrupt):
+        print("\nStopped.", file=sys.stderr)
+        return 1
+    if picked is None:
+        return 1
+    store = Store(site.state_db, readonly=True)
+    try:
+        bodies = [json.loads(b) for b in store.qc_report(picked[0])]
+    finally:
+        store.close()
+    out.write(qccsv.table(bodies))
+    return 0
+
+
 def main(site: SiteConfig, args: list[str], routing_path: Path = ROUTING) -> int:
-    if args != ["setup"]:
-        print("Usage: hyperwheel qc setup")
-        return 2
-    return QcSetup(site, routing_path).run()
+    if args == ["setup"]:
+        return QcSetup(site, routing_path).run()
+    if len(args) in (2, 3) and args[0] == "reviewers" and args[1] in ("list", "add", "remove"):
+        return Reviewers(site, routing_path).run(args[1], args[2] if len(args) == 3 else None)
+    if len(args) in (1, 2) and args[0] == "report":
+        if os.geteuid() != 0:
+            print("'hyperwheel qc report' needs administrator rights. Run it as root.")
+            return 2
+        return report(site, args[1] if len(args) == 2 else None, routing_path)
+    print(USAGE)
+    return 2

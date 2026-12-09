@@ -216,6 +216,11 @@ _SCHEMA = [
     ALTER TABLE files ADD COLUMN backed_up_at REAL;
     ALTER TABLE files ADD COLUMN backup_skipped_at REAL
     """,
+    # version 7: each QC form's full record (the JSON uploaded to GRIP), kept for the dataset's QC report for as
+    # long as the dataset is on the Pi
+    """
+    ALTER TABLE qc_reviews ADD COLUMN body TEXT
+    """,
 ]
 
 
@@ -670,9 +675,11 @@ class Store:
             )
 
     def forget_project(self, project: str) -> None:
-        """A dataset taken off this Pi: its key status and its open key flags go."""
+        """A dataset taken off this Pi: its key status, its open key flags and its QC report go."""
         with self.transaction() as db:
             db.execute("DELETE FROM key_status WHERE project = ?", (project,))
+            db.execute("UPDATE qc_reviews SET body = NULL WHERE study_id IN (SELECT id FROM studies WHERE project = ?)",
+                       (project,))  # its QC report goes with it
             db.execute("UPDATE flags SET cleared_at = ? WHERE cleared_at IS NULL AND project = ?",
                        (self.clock(), project))
 
@@ -722,11 +729,17 @@ class Store:
             db.execute("DELETE FROM qc_copies WHERE orthanc_instance_id = ?", (orthanc_instance_id,))
 
     def add_qc_review(self, study_id: int, file_id: int, form: str, series_uid: str | None, reviewer: str,
-                      submitted_at: float, inbox_name: str | None = None) -> None:
+                      submitted_at: float, inbox_name: str | None = None, body: str | None = None) -> None:
         with self.transaction() as db:
             db.execute("INSERT INTO qc_reviews (study_id, file_id, form, series_uid, reviewer, submitted_at, "
-                       "inbox_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                       (study_id, file_id, form, series_uid, reviewer, submitted_at, inbox_name))
+                       "inbox_name, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (study_id, file_id, form, series_uid, reviewer, submitted_at, inbox_name, body))
+
+    def qc_report(self, project: str) -> list[str]:
+        """Every QC form sent for a dataset (its JSON), oldest first: its QC report."""
+        return [r[0] for r in self._db.execute(
+            "SELECT q.body FROM qc_reviews q JOIN studies s ON s.id = q.study_id "
+            "WHERE s.project = ? AND q.body IS NOT NULL ORDER BY q.submitted_at, q.id", (project,))]
 
     def qc_filed(self, inbox_name: str) -> bool:
         return self._db.execute("SELECT 1 FROM qc_reviews WHERE inbox_name = ?", (inbox_name,)).fetchone() is not None

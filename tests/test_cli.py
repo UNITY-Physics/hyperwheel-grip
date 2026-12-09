@@ -13,15 +13,19 @@ from hyperwheel.installer import SUDO_RULE
 
 DATA_MANAGER_HELP = """\
 What you can do on this Pi:
-  hyperwheel status             Is everything on GRIP, and is it safe to switch off?
-  hyperwheel doctor             Check the cable, the scanner and the internet
-  hyperwheel datasets list      The GRIP datasets, their scanner logins, and whether each key works
-  hyperwheel datasets add       Add a GRIP dataset with its login and key (asks your password)
-  hyperwheel datasets change    Change a dataset's logins, or replace its key (asks your password)
-  hyperwheel datasets remove    Remove a dataset and its key (asks your password)
-  hyperwheel scanner password   Set the scanner's RRDF password (asks your password)
-  hyperwheel qc setup           Visual QC for a dataset: its form and QC password (asks your password)
-  hyperwheel update status      Which version is running, and is an update waiting
+  hyperwheel status                Is everything on GRIP, and is it safe to switch off?
+  hyperwheel doctor                Check the cable, the scanner and the internet
+  hyperwheel datasets list         The GRIP datasets, their scanner logins, and whether each key works
+  hyperwheel datasets add          Add a GRIP dataset with its login and key (asks your password)
+  hyperwheel datasets change       Change a dataset's logins, or replace its key (asks your password)
+  hyperwheel datasets remove       Remove a dataset and its key (asks your password)
+  hyperwheel scanner password      Set the scanner's RRDF password (asks your password)
+  hyperwheel qc setup              Visual QC for a dataset: its form and QC password (asks your password)
+  hyperwheel qc reviewers list     The reviewers a dataset's QC page offers by name
+  hyperwheel qc reviewers add      Add a reviewer, with an optional email (asks your password)
+  hyperwheel qc reviewers remove   Remove a reviewer (asks your password)
+  hyperwheel qc report             Every QC form sent for a dataset, as a CSV (asks your password)
+  hyperwheel update status         Which version is running, and is an update waiting
 
 Type them just as shown. Hyperwheel asks for your password when it needs it."""
 

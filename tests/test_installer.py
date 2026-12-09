@@ -307,7 +307,8 @@ def test_the_data_manager_sudo_rule_is_checked_by_visudo_then_put_in_place(tmp_p
     assert " ".join(asks.replace("\\", "").split()) == (
         "/usr/local/bin/hyperwheel datasets add, /usr/local/bin/hyperwheel datasets change, "
         "/usr/local/bin/hyperwheel datasets remove, /usr/local/bin/hyperwheel scanner password, "
-        "/usr/local/bin/hyperwheel qc setup")
+        "/usr/local/bin/hyperwheel qc setup, /usr/local/bin/hyperwheel qc reviewers add, "
+        "/usr/local/bin/hyperwheel qc reviewers remove, /usr/local/bin/hyperwheel qc report")
     assert "grip" not in SUDO_RULE  # GRIP's address decides the region a site's data goes to: admin only
 
 

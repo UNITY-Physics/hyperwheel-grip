@@ -31,6 +31,10 @@ DATA_MANAGER = (
     ("datasets remove", "Remove a dataset and its key (asks your password)"),
     ("scanner password", "Set the scanner's RRDF password (asks your password)"),
     ("qc setup", "Visual QC for a dataset: its form and QC password (asks your password)"),
+    ("qc reviewers list", "The reviewers a dataset's QC page offers by name"),
+    ("qc reviewers add", "Add a reviewer, with an optional email (asks your password)"),
+    ("qc reviewers remove", "Remove a reviewer (asks your password)"),
+    ("qc report", "Every QC form sent for a dataset, as a CSV (asks your password)"),
     ("update status", "Which version is running, and is an update waiting"),
 )
 # Shown only until the Pi is set up (the sudo rule allows it only until then, without a password).
@@ -51,7 +55,7 @@ DATASETS_ACTIONS = {"list", "add", "change", "remove"}
 OLD_KEYS = {"list": "hyperwheel datasets list", "set": "hyperwheel datasets change"}
 SCANNER_ACTIONS = {"password"}
 GRIP_ACTIONS = {"address"}
-QC_ACTIONS = {"setup"}
+QC_ACTIONS = {"setup", "reviewers", "report"}
 UPDATE_ACTIONS = {"check", "now", "hold", "release-hold", "status", "channel"}
 
 
@@ -119,7 +123,7 @@ def problem(argv: Sequence[str]) -> str | None:
     if command == "qc" and rest and rest[0] not in QC_ACTIONS:
         return f"There's no command 'hyperwheel qc {argv[1]}'."
     if command == "qc" and not rest:
-        return "'hyperwheel qc' needs one more word: setup."
+        return "'hyperwheel qc' needs one more word: setup, reviewers or report."
     if command == "update" and rest and rest[0] not in UPDATE_ACTIONS:
         return f"There's no command 'hyperwheel update {argv[1]}'."
     if command == "update" and not rest:

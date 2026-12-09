@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import qc
+from . import qc, qccsv
 from .config import Routing, SiteConfig
 from .ids import is_uid, quote_path
 from .orthanc import OrthancClient, OrthancError, OrthancNotFound
@@ -77,6 +77,7 @@ class QcPage:
     orthanc: Callable[[], OrthancClient]
     forms_dir: Path = qc.FORMS
     inbox: Path = qc.INBOX
+    reviewers: dict[str, list[qc.Reviewer]] = field(default_factory=dict)
     clock: Callable[[], float] = time.time
     gate: Gate = field(default_factory=Gate)
     sessions: Sessions = field(default_factory=Sessions)
@@ -249,14 +250,28 @@ class QcPage:
     def form(self, dataset: str) -> dict:
         d = self.datasets[dataset]
         components, _ = qc.read_form(d.form, self.forms_dir)
-        return {"name": d.form, "level": d.level, "components": [_public(c) for c in components]}
+        return {"name": d.form, "level": d.level, "components": [_public(c) for c in components],
+                "reviewers": [r.name for r in self.reviewers.get(dataset, [])]}
+
+    def report(self, dataset: str) -> bytes:
+        """Every QC form sent for this dataset, one line each, as the form parser's table."""
+        with self._store() as store:
+            bodies = [json.loads(b) for b in store.qc_report(dataset)]
+        return qccsv.table(bodies).encode()
 
     def submit(self, dataset: str, body: object) -> dict:
         """Check a finished form, and leave it in the inbox for Hyperwheel to file (it checks it again)."""
         if not isinstance(body, dict):
             raise Refused(400, "Send the form from the QC page.")
         reviewer = " ".join(str(body.get("reviewer") or "").split())
-        if not reviewer or len(reviewer) > qc.MAX_REVIEWER or not reviewer.isprintable():
+        listed = self.reviewers.get(dataset, [])
+        email = None
+        if listed:  # the data manager's list: one of its names, with its email
+            match = next((r for r in listed if r.name == reviewer), None)
+            if match is None:
+                raise Refused(400, "Please choose your name from the list.")
+            email = match.email
+        elif not reviewer or len(reviewer) > qc.MAX_REVIEWER or not reviewer.isprintable():
             raise Refused(400, f"Please type your name (at most {qc.MAX_REVIEWER} characters).")
         d = self.datasets[dataset]
         try:
@@ -276,7 +291,8 @@ class QcPage:
                 raise Refused(400, "This dataset's form is one per session.")
             try:
                 qc.to_inbox(self.inbox, project=dataset, study_uid=study.study_uid, form=d.form,
-                            series_uid=series_uid, reviewer=reviewer, answers=answers, submitted_at=self.clock())
+                            series_uid=series_uid, reviewer=reviewer, answers=answers, submitted_at=self.clock(),
+                            reviewer_email=email)
             except OSError as e:
                 log.error("QC page: a form for %s couldn't be saved in the inbox (%s)", dataset, e)
                 raise Refused(503, NOT_SAVED) from None
@@ -348,6 +364,12 @@ class QcPage:
             if path == ROOT + "/api/form" and h.command == "GET":
                 h._drain()
                 return _json(h, 200, self.form(dataset))
+            if path == ROOT + "/api/report" and h.command == "GET":
+                h._drain()
+                name = f"qc-report_{self.label(dataset)}_{time.strftime('%Y-%m-%d', time.localtime(self.clock()))}.csv"
+                name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+                return h._send(200, self.report(dataset), "text/csv; charset=utf-8",
+                               {"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
             if path == ROOT + "/api/frame" and h.command == "GET":
                 h._drain()
                 one = lambda k: query.get(k, [None])[0]  # noqa: E731
@@ -566,7 +588,8 @@ def main(args: list[str]) -> int:
                              timeout_s=site.orthanc.timeout_s)
 
     hashes = read_hashes(where / "qc-passwords" if where else qc.PASSWORDS)
-    page = QcPage(site=site, routing=routing, datasets=datasets, hashes=hashes, orthanc=orthanc,
+    reviewers = qc.load_reviewers(where / "qc-reviewers" if where else qc.REVIEWERS)
+    page = QcPage(site=site, routing=routing, datasets=datasets, hashes=hashes, orthanc=orthanc, reviewers=reviewers,
                   gate=Gate(failures=SharedFailures(SHARED_FAILURES)))
     servers = [make_server(page, address, PORT, context) for address in ADDRESSES]
     for server in servers[1:]:
@@ -601,11 +624,13 @@ SIGN_IN_PAGE = """<!doctype html>
   button { margin-top:18px; font-size:17px; padding:10px 18px; border:0; border-radius:8px; background:#0066cc;
            color:#fff; }
   .message { color:#d70015; font-weight:600; }
+  .research { font-size:14px; }
 </style>
 </head>
 <body>
 <main>
   <h1>QC</h1>
+  <p class="research">For research quality review only. Not for diagnosis.</p>
   <p>Type your dataset's QC password. You see only that dataset's sessions.</p>
   <p class="message">{message}</p>
   <form method="post" action="/qc/sign-in">
@@ -639,6 +664,7 @@ APP_PAGE = """<!doctype html>
   header .link { border:0; background:none; color:var(--blue); padding:6px 0; cursor:pointer; }
   header .title { font-weight:600; }
   header .meta { color:var(--sub); }
+  header .research { font-size:12px; color:var(--sub); }
   header .end { margin-left:auto; display:flex; align-items:center; gap:14px; }
   header .days { font-size:13px; color:var(--sub); background:var(--chip); padding:4px 10px; border-radius:999px; }
   header form { margin:0; }
@@ -653,6 +679,9 @@ APP_PAGE = """<!doctype html>
   .card .top span:last-child { margin-left:auto; font-weight:400; color:var(--sub); font-size:13px; }
   .card .sub { color:var(--sub); font-size:13px; margin-top:2px; }
   .bad { color:var(--bad); font-weight:600; }
+  .listhead { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; margin-bottom:10px; }
+  .listhead p { margin:0; }
+  .report { margin-left:auto; color:var(--blue); text-decoration:none; font-size:15px; }
 
   /* A session: series, viewer and form side by side, each scrolling on its own. The page itself never scrolls. */
   #main.session { overflow:hidden; display:grid; grid-template-columns:132px minmax(0,1fr) 420px; }
@@ -767,6 +796,7 @@ APP_PAGE = """<!doctype html>
 <header>
   <button id="back" class="link" hidden>&lsaquo; Sessions</button>
   <span class="title">{dataset}</span>
+  <span class="research">For research quality review only. Not for diagnosis.</span>
   <span id="meta" class="meta"></span>
   <span class="end">
     <span id="days" class="days" hidden></span>
@@ -843,7 +873,10 @@ async function showSessions() {
       $('div', {class: 'sub'}, sent)));
   }
   main.replaceChildren($('div', {class: 'page'},
-    $('p', {class: 'muted', style: 'margin-top:0'}, 'Sessions of the last 30 days. Pick one to review it.'), list));
+    $('div', {class: 'listhead'},
+      $('p', {class: 'muted'}, 'Sessions of the last 30 days. Pick one to review it.'),
+      $('a', {class: 'report', href: '/qc/api/report', download: ''}, 'Download QC report (CSV)')),
+    list));
 }
 
 const seriesName = s => (s.number ? 'Series ' + s.number + ' · ' : '') + (s.label || 'Series') + (s.time ? ' · ' + s.time : '');
@@ -1025,8 +1058,14 @@ function hints(c) {
 function buildForm(session, views, viewer, sent, restored) {
   const answers = Object.assign({}, restored);
   const rows = new Map(), cards = [], texts = new Map(), fills = new Map();
-  const reviewer = $('input', {type: 'text', id: 'reviewer', class: 't', maxlength: 80, autocomplete: 'name'});
-  reviewer.value = remembered();
+  // The data manager's list of this dataset's reviewers, or (none yet) the name typed in.
+  const listed = form.reviewers || [];
+  const reviewer = listed.length
+    ? $('select', {id: 'reviewer', class: 't'}, $('option', {value: ''}, 'Choose your name'),
+        listed.map(n => $('option', {value: n}, n)))
+    : $('input', {type: 'text', id: 'reviewer', class: 't', maxlength: 80, autocomplete: 'name'});
+  const before = remembered();
+  reviewer.value = !listed.length || listed.includes(before) ? before : '';
   const nameRow = $('div', {class: 'q'}, $('label', {class: 'f', for: 'reviewer'}, 'Your name ', $('span', {class: 'req'}, '*')), reviewer);
   const target = $('div', {class: 'target'});
   const scroll = $('div', {class: 'scroll'});
@@ -1130,10 +1169,12 @@ function buildForm(session, views, viewer, sent, restored) {
   function mark(row) {
     if (row.classList.contains('missing')) return;
     row.classList.add('missing');
-    row.append($('div', {class: 'ask'}, row === nameRow ? 'Please type your name.' : 'Please answer this one.'));
+    row.append($('div', {class: 'ask'}, row === nameRow ? (listed.length ? 'Please choose your name.' : 'Please type your name.')
+                                                        : 'Please answer this one.'));
   }
   function unmark(row) { if (row.classList.contains('missing')) { row.classList.remove('missing'); row.querySelector('.ask')?.remove(); } }
   reviewer.addEventListener('input', refresh);
+  reviewer.addEventListener('change', refresh);
 
   function seriesTarget() {
     if (form.level !== 'series') return null;
