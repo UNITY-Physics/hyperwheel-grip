@@ -8,10 +8,10 @@ the parser's output.
   Repeats aren't in the table (the JSON next to it has them).
 - A series form (QC) follows the parser's file-level pivot in ``app/main.py``: the series becomes AXI_T2, COR_T2 and
   so on (``simplify_label``), and each answer 0, 1, 2 becomes good, unsure, bad in that series' column.
-- ``QC_all_T1`` and ``QC_all_T2`` follow ``app/main.py``, step 8, exactly. Its T2 columns are picked with the
-  pattern ``quality_T2|quality_AXI_T2|quality_SAG_T2|quality_COR_T2``, which also takes the orientation-less
-  ``quality_T2`` column. That one is blank on a session form, and a blank T2 column makes it "incomplete", so
-  ``QC_all_T2`` is "incomplete" whatever the answers, as in the parser's own output.
+- ``QC_all_T1`` and ``QC_all_T2`` follow ``app/main.py``, step 8, with the fix proposed in the parser's PR #2 (not
+  merged yet), which leaves the orientation-less ``quality_T2`` column out of the "incomplete" check, as
+  ``session_level.py`` does. Until the parser has it, its own output still says "incomplete" there. T2 is
+  "incomplete" when the AXI, COR or SAG quality is blank, and the other rules look at every quality column.
 - ``reviewer_email`` is the reviewer's email if the data manager added one, otherwise the name.
 - A cell starting with = + - or @ gets a ' in front, so a spreadsheet shows it as text and never runs it.
 """
@@ -84,10 +84,11 @@ def _series_label(series: dict) -> str:
     return f"{series.get('number') or '00'}_{description or 'NoDescription'}"
 
 
-def qc_status(values: list[str | None], contrast: str) -> str:
-    """The parser's ``determine_qc_status`` (app/main.py, step 8), blanks as None."""
+def qc_status(values: list[str | None], contrast: str, required: list[str | None] | None = None) -> str:
+    """The parser's ``determine_qc_status`` (app/main.py, step 8), blanks as None. ``required``: the columns whose
+    blank makes T2 incomplete (all of them if not given)."""
     filled = [v if v is not None else "good" for v in values]
-    if any(v is None for v in values) and contrast == "T2":
+    if any(v is None for v in (values if required is None else required)) and contrast == "T2":
         return "incomplete"
     if all(v == "good" for v in filled):
         return "passed"
@@ -131,7 +132,8 @@ def row(body: dict) -> dict[str, str]:
     for contrast in ("T1", "T2"):
         pattern = re.compile(f"quality_{contrast}|quality_AXI_{contrast}|quality_SAG_{contrast}|quality_COR_{contrast}")
         columns = [c for c in HEADER if pattern.search(c)]
-        out[f"QC_all_{contrast}"] = qc_status([out[c] for c in columns], contrast)
+        required = [out[c] for c in columns if c != f"quality_{contrast}"]
+        out[f"QC_all_{contrast}"] = qc_status([out[c] for c in columns], contrast, required)
     return {k: _cell(v) for k, v in out.items()}
 
 
