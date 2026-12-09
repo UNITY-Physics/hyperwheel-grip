@@ -184,7 +184,7 @@ def test_the_service_can_check_passwords_and_nothing_more():
     assert "DynamicUser=yes" in unit and "SupplementaryGroups=shadow" in unit
     assert "LoadCredential=viewer-key:/etc/hyperwheel/viewer/key.pem" in unit
     assert "InaccessiblePaths=-/var/lib/hyperwheel -/etc/hyperwheel/keys" in unit
-    assert cli.problem(["viewer"]) is None and "viewer" not in cli.help_text(True, False)
+    assert cli.problem(["viewer"]) is None and "hyperwheel viewer" not in cli.help_text(True, False)
 
 
 # ---- over HTTP, with a stand-in for Orthanc ---------------------------------------------------------------

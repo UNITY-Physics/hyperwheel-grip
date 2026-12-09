@@ -475,7 +475,7 @@ def test_a_form_is_filed_once_even_if_the_pi_stops_between_filing_and_tidying(pa
     file_inbox(env, p)
     path.write_bytes(kept)  # as if the Pi stopped before the inbox copy was removed
     assert file_inbox(env, p) == 0 and not path.exists()
-    assert len(env.store.files(ours.id, kind="rrdf")) == 1
+    assert sorted(f.name.rsplit(".", 1)[1] for f in env.store.files(ours.id, kind="rrdf")) == ["csv", "json"]
 
 
 def test_if_a_form_cant_be_saved_the_page_says_so(page):

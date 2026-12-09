@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import qccsv
 from .installer import write_durably
 from .ids import is_uid
 from .orthanc import Orthanc, OrthancError
@@ -61,9 +62,13 @@ SET_ASIDE = "set-aside"
 MAX_INBOX_BYTES = 256 * 1024
 PART_WAIT_S = 3600  # a hidden file still there this long after it was started was never saved whole
 PASSWORDS = ETC / "qc-passwords.json"
+REVIEWERS = ETC / "qc-reviewers.json"  # root-only: each dataset's reviewers, a name and an optional email
+EMAIL = re.compile(r"[^@\s]{1,64}@[^@\s]+\.[^@\s]+")
+MAX_EMAIL = 254
 LEVELS = ("session", "series")
 FORM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-QC_FILE = re.compile(r"qc_[A-Za-z0-9][A-Za-z0-9_-]{0,63}_\d{8}_\d{6}\.json")
+# A form's JSON (qc_<form>_<sent>.json) and its CSV line (qc_<form>_<session label>_<sent>.csv).
+QC_FILE = re.compile(r"qc_[A-Za-z0-9][A-Za-z0-9_-]{0,90}_\d{8}_\d{6}\.(json|csv)")
 MAX_FORM_BYTES = 1024 ** 2
 MAX_TEXT = 4000
 MAX_REVIEWER = 80
@@ -114,6 +119,44 @@ def load_settings(path: Path = SETTINGS) -> dict[str, QcDataset]:
         else:
             log.warning("%s: QC settings for %s not used (form and level needed)", path, name)
     return out
+
+
+@dataclass(frozen=True)
+class Reviewer:
+    name: str
+    email: str | None = None
+
+
+def good_name(name: object) -> bool:
+    return isinstance(name, str) and bool(name.strip()) and len(name) <= MAX_REVIEWER and name.isprintable() \
+        and name == " ".join(name.split())
+
+
+def good_email(email: object) -> bool:
+    return isinstance(email, str) and len(email) <= MAX_EMAIL and bool(EMAIL.fullmatch(email))
+
+
+def load_reviewers(path: Path = REVIEWERS) -> dict[str, list[Reviewer]]:
+    """Each dataset's reviewers, by name on the Pi. Never fails: a missing or broken file has none (the QC page then
+    asks reviewers to type their name)."""
+    try:
+        data = json.loads(path.read_text() or "{}")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        log.warning("%s can't be read (%s). Reviewers type their name until it's fixed", path, e)
+        return {}
+    out: dict[str, list[Reviewer]] = {}
+    for dataset, people in (data.items() if isinstance(data, dict) else []):
+        for p in people if isinstance(people, list) else []:
+            if isinstance(p, dict) and good_name(p.get("name")) and (p.get("email") is None or good_email(p["email"])):
+                out.setdefault(dataset, []).append(Reviewer(p["name"], p.get("email")))
+    return out
+
+
+def reviewers_text(reviewers: dict[str, list[Reviewer]]) -> str:
+    return json.dumps({d: [{"name": r.name, **({"email": r.email} if r.email else {})} for r in people]
+                       for d, people in reviewers.items() if people}, indent=2, ensure_ascii=False) + "\n"
 
 
 def settings_text(datasets: dict[str, QcDataset]) -> str:
@@ -302,15 +345,25 @@ def file_name(form: str, when: float) -> str:
     return f"qc_{form}_{datetime.fromtimestamp(when, timezone.utc):%Y%m%d_%H%M%S}.json"
 
 
+def csv_name(form: str, study: Study, when: float) -> str:
+    """qc_<form>_<session label>_<sent time>.csv: sorts with its session, and a second review is a second file."""
+    label = qccsv.session_label(study.study_date, study.study_time)
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d_\d\d_\d\d", label):
+        label = "unknown-session"
+    return f"qc_{form}_{label}_{datetime.fromtimestamp(when, timezone.utc):%Y%m%d_%H%M%S}.csv"
+
+
 def submit(store: Store, staging: Path, *, study: Study, project_name: str, dataset: str, pi: str, form: str,
            form_sha256: str, answers: dict, reviewer: str, patient_id: str | None, series: dict | None,
-           now: float | None = None, inbox_name: str | None = None) -> File:
-    """Write one review as a new file of its session, queued for GRIP. A second review is a second file."""
+           now: float | None = None, inbox_name: str | None = None, reviewer_email: str | None = None) -> File:
+    """Write one review as new files of its session, queued for GRIP: its JSON (the full record) and its line of
+    the form parser's table as a CSV. A second review is a second pair of files."""
     now = time.time() if now is None else now
     folder = staging / project_name / study.study_uid / "QC"
     taken = {f.name for f in store.files(study.id, kind="rrdf")}
-    while (name := file_name(form, now)) in taken or (folder / name).exists():
+    while any(n in taken or (folder / n).exists() for n in (file_name(form, now), csv_name(form, study, now))):
         now += 1  # two reviews in the same second: never an overwrite
+    name = file_name(form, now)
     body = {
         "form": form,
         "form_sha256": form_sha256,
@@ -320,19 +373,35 @@ def submit(store: Store, staging: Path, *, study: Study, project_name: str, data
         "patient_id": patient_id,
         "dataset": dataset,
         "reviewer": reviewer,
+        **({"reviewer_email": reviewer_email} if reviewer_email else {}),
         "submitted_at": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "pi": pi,
         **({"series": series} if series is not None else {}),
         "answers": answers,
     }
     data = (json.dumps(body, indent=2, ensure_ascii=False) + "\n").encode()
-    path = folder / name
+    try:
+        line = qccsv.table([body]).encode()
+    except Exception as e:  # noqa: BLE001 - the JSON, the full record, goes up whatever happens to its CSV line
+        line = None
+        log.error("study %s: the CSV line of QC form %s couldn't be made (%s). Its JSON goes up without it",
+                  study.study_uid, name, e)
+    path, csv_path = folder / name, folder / csv_name(form, study, now)
     folder.mkdir(parents=True, exist_ok=True)
     write_durably(path, data, 0o640)
-    with store.transaction():  # both or neither: a form from the inbox is never filed twice
+    if line is not None:
+        write_durably(csv_path, line, 0o640)
+    with store.transaction():  # all or nothing: a form from the inbox is never filed twice
         f = store.add_file(kind="rrdf", name=name, state="pulled", study_id=study.id, path=str(path),
                            size=len(data), sha256=hashlib.sha256(data).hexdigest())
-        store.add_qc_review(study.id, f.id, form, (series or {}).get("uid"), reviewer, now, inbox_name)
+        if line is not None:
+            store.add_file(kind="rrdf", name=csv_path.name, state="pulled", study_id=study.id, path=str(csv_path),
+                           size=len(line), sha256=hashlib.sha256(line).hexdigest())
+        else:
+            store.raise_flag("QC_CSV_FAILED", f"The CSV line of QC form {name} couldn't be made, so only its JSON "
+                             "went to GRIP. Ask your Hyperwheel admin.", study_id=study.id, level="flag")
+        store.add_qc_review(study.id, f.id, form, (series or {}).get("uid"), reviewer, now, inbox_name,
+                            json.dumps(body, ensure_ascii=False))
     log.info("study %s: QC form %s from the QC page, queued for GRIP as %s", study.study_uid, form, name)
     return f
 
@@ -345,11 +414,12 @@ class InboxProblem(Exception):
 
 
 def to_inbox(inbox: Path, *, project: str, study_uid: str, form: str, series_uid: str | None, reviewer: str,
-             answers: dict, submitted_at: float) -> str:
+             answers: dict, submitted_at: float, reviewer_email: str | None = None) -> str:
     """Written by the QC page: one finished form, whole or not at all (a hidden file first, then renamed)."""
     name = f"{secrets.token_hex(16)}.json"
     data = json.dumps({"project": project, "study_instance_uid": study_uid, "form": form, "series_uid": series_uid,
-                       "reviewer": reviewer, "answers": answers, "submitted_at": submitted_at}).encode()
+                       "reviewer": reviewer, **({"reviewer_email": reviewer_email} if reviewer_email else {}),
+                       "answers": answers, "submitted_at": submitted_at}).encode()
     write_durably(inbox / name, data, 0o640)
     return name
 
@@ -433,6 +503,9 @@ def _file_one(store: Store, path: Path, *, staging: Path, settings: dict[str, Qc
     if not (isinstance(reviewer, str) and reviewer.strip() and len(reviewer) <= MAX_REVIEWER
             and reviewer.isprintable()):
         raise InboxProblem("it has no reviewer's name")
+    email = body.get("reviewer_email")
+    if email is not None and not good_email(email):
+        raise InboxProblem("its reviewer's email isn't an email address")
     when = body.get("submitted_at")
     if not isinstance(when, (int, float)) or isinstance(when, bool) or not now - 7 * 86400 < when <= now + 300:
         raise InboxProblem("it has no time it was sent")
@@ -450,7 +523,7 @@ def _file_one(store: Store, path: Path, *, staging: Path, settings: dict[str, Qc
     submit(store, staging, study=study, project_name=project,
            dataset=(project_.client_id or project) if project_ else project, pi=pi, form=d.form, form_sha256=sha,
            answers=answers, reviewer=reviewer, patient_id=patient_id(store, study, orthanc), series=series,
-           now=float(when), inbox_name=path.name)
+           now=float(when), inbox_name=path.name, reviewer_email=email)
 
 
 def patient_id(store: Store, study: Study, orthanc: Orthanc) -> str | None:
