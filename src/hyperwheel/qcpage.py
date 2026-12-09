@@ -1023,12 +1023,19 @@ class View {
   }
   async auto() {
     // From this slice's own pixels: rendered over the series' measured range (what its bits allow if that couldn't
-    // be measured), then the 1st to 99th percentile of what isn't background.
-    if (!this.series || !this.series.slices.length) return;
+    // be measured), then the 1st to 99th percentile of what isn't background. A slice brighter than that range is
+    // read again over all its bits allow, so it's never clipped.
+    const series = this.series, slice = this.slice;
+    if (!series || !series.slices.length) return;
     await this.measure();
-    const full = this.full();
-    const at = await this.histogram(full / 2, full).catch(() => null);
-    if (!at) return;
+    if (series !== this.series || slice !== this.slice) return;  // moved on meanwhile: pressed again if wanted
+    let full = this.full();
+    let at = await this.histogram(full / 2, full).catch(() => null);
+    if (at && at(0.99) >= 254 && full < 2 ** (series.bits || 12)) {
+      full = 2 ** (series.bits || 12);
+      at = await this.histogram(full / 2, full).catch(() => null);
+    }
+    if (!at || series !== this.series) return;
     const lo = (at(0.01) / 255) * full, hi = ((at(0.99) + 1) / 255) * full;
     this.setWindow((lo + hi) / 2, Math.max(hi - lo, full / 256));
   }
