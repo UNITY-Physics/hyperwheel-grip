@@ -943,9 +943,9 @@ class View {
     }
   }
   showLevels(on) { this.levels.hidden = !on; this.sliderBox.hidden = on; if (on) this.measure(); }
-  async histogram(center, width) {
-    // This slice rendered with this window: how many pixels at each of the 256 shades, background left out.
-    const r = await fetch(frameUrl(this.series.slices[this.slice], {center, width}), {credentials: 'same-origin'});
+  async histogram(center, width, slice = this.series.slices[this.slice]) {
+    // A slice rendered with this window: how many pixels at each of the 256 shades, background left out.
+    const r = await fetch(frameUrl(slice, {center, width}), {credentials: 'same-origin'});
     if (!r.ok) return null;
     const bitmap = await createImageBitmap(await r.blob());
     const canvas = document.createElement('canvas');
@@ -962,10 +962,11 @@ class View {
     const series = this.series;
     if (!series || !series.slices.length || series.top || series.measuring) return;
     series.measuring = true;
+    const slice = series.slices[this.slice];  // this series' slice, even if another is picked meanwhile
     let top = 2 ** (series.bits || 12);
     try {
       for (let pass = 0; pass < 2; pass++) {
-        const at = await this.histogram(top / 2, top);
+        const at = await this.histogram(top / 2, top, slice);
         if (!at) break;
         const found = ((at(0.999) + 1) / 255) * top;
         if (found >= top * 0.98) break;
