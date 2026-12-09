@@ -741,6 +741,8 @@ APP_PAGE = """<!doctype html>
   .sent { background:#e9f6ec; color:var(--ok); border-radius:12px; padding:10px 12px; font-size:13px;
           margin-bottom:16px; }
   .sent b { font-weight:600; }
+  .restored { background:#fff4d6; color:#6b4e00; border:1px solid #f0c75e; border-radius:12px; padding:10px 12px;
+              font-size:14px; font-weight:600; margin:0 0 14px; }
   .already { font-size:12px; color:var(--sub); margin:0 0 14px; }
   .already ul { margin:2px 0 0; padding-left:16px; }
   label.f { display:block; font-weight:600; font-size:13px; margin:0 0 6px; }
@@ -1101,13 +1103,21 @@ function logic(rule, data) {
   if (op === 'and') return v.every(truthy);
   return false;
 }
+// As qc.py: a "repeated?" question (repeat_<sequence>) is hidden when its sequence is answered Not acquired.
+const NA = /not acquired/i;
+function notAcquired(c, data) {
+  if (!c.key.startsWith('repeat_')) return false;
+  const q = form.components.find(x => x.key === 'quality_' + c.key.slice('repeat_'.length)) || {};
+  return (q.values || []).some(v => v.value === data[q.key] && NA.test(v.label || ''));
+}
 function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 function visible(answers) {
   let shown = form.components;
   for (let n = 0; n <= form.components.length; n++) {
     const data = {};
     for (const c of shown) if (answers[c.key] !== undefined) data[c.key] = answers[c.key];
-    const now = form.components.filter(c => !c.condition || (x => Array.isArray(x) ? x.length > 0 : !!x)(logic(c.condition, data)));
+    const now = form.components.filter(c => (!c.condition || (x => Array.isArray(x) ? x.length > 0 : !!x)(logic(c.condition, data)))
+                                            && !notAcquired(c, data));
     if (now.map(c => c.key).join() === shown.map(c => c.key).join()) return now;
     shown = now;
   }
@@ -1132,6 +1142,17 @@ function hints(c) {
 
 function buildForm(session, views, viewer, sent, restored) {
   const answers = Object.assign({}, restored);
+  // "Was the ... sequence repeated?" from the series the Pi has (as First and Repeat side by side), only when every
+  // matched series has the very same name: one is No, two or more is Yes. Otherwise blank. Still editable.
+  for (const c of form.components) {
+    const seq = c.type === 'radio' && c.key.startsWith('repeat_') && sequenceOf(c.key);
+    if (!seq || answers[c.key] !== undefined) continue;
+    const matched = seriesFor(seq, session.series).map(i => session.series[i].label);
+    const runs = new Set(matched).size === 1 ? matched.length : 0;
+    const yes = (c.values || []).find(v => /^\s*yes\s*$/i.test(v.label)), no = (c.values || []).find(v => /^\s*no\s*$/i.test(v.label));
+    const v = runs > 1 ? yes : runs === 1 ? no : null;
+    if (v) answers[c.key] = v.value;
+  }
   const rows = new Map(), cards = [], texts = new Map(), fills = new Map();
   // The data manager's list of this dataset's reviewers, or (none yet) the name typed in.
   const listed = form.reviewers || [];
@@ -1148,7 +1169,9 @@ function buildForm(session, views, viewer, sent, restored) {
   scroll.append(failed);
   if (sent) scroll.append($('div', {class: 'sent'}, '✓ ', $('b', {}, 'Sent by ' + sent.name + ' at ' + sent.at + '.'),
                                     ' It goes to GRIP with this session. You can send another.'));
-  if (restored) scroll.append($('div', {class: 'already'}, 'The answers you typed before signing in again are back. Check them before you send.'));
+  if (restored && Object.keys(restored).length) scroll.append($('div', {class: 'restored', role: 'status'},
+    reviewer.value ? 'Your answers are back. Check them, then press Send to GRIP.'
+                   : 'Your answers are back. Choose your name, check them, then press Send to GRIP.'));
   if (session.reviews.length) scroll.append($('div', {class: 'already'}, 'QC sent for this session:',
     $('ul', {}, session.reviews.map(r => $('li', {}, r.form + ' by ' + r.reviewer + ', ' + r.at +
       (r.series ? ' (series ' + ((session.series.find(s => s.uid === r.series) || {}).number || '?') + ')' : ''))))));
@@ -1159,16 +1182,20 @@ function buildForm(session, views, viewer, sent, restored) {
   const el = $('aside', {class: 'form', 'aria-label': 'QC form'}, scroll, $('div', {class: 'foot'}, prog, send));
 
   const answered = c => answers[c.key] !== undefined;
-  const set = (c, value) => { if (value === undefined) delete answers[c.key]; else answers[c.key] = value; refresh(); };
+  let typed = !!restored;  // only answers the reviewer gave are kept, not the filled-in "repeated?" ones alone
+  const set = (c, value) => { if (value === undefined) delete answers[c.key]; else answers[c.key] = value; typed = true; refresh(); };
   function input(c) {
     if (c.type === 'radio') {
-      const values = c.values || [];
+      // A repeat was acquired, so its quality question has no Not acquired. Acquisition 1/2 read as First/Repeat.
+      const values = (c.values || []).filter(v => !(/_repeat$/.test(c.key) && NA.test(v.label || '')));
+      const shownLabel = v => /^\s*acquisition\s*1\s*\(first\)\s*$/i.test(v.label) ? 'First acquisition'
+        : /^\s*acquisition\s*2\s*\(repeat\)\s*$/i.test(v.label) ? 'Repeat acquisition' : v.label;
       const long = values.some(v => v.label.length > 22) || values.reduce((n, v) => n + v.label.length, 0) > 44;
       const box = $('div', {class: 'choice' + (long ? ' stack' : ''), role: 'radiogroup'});
       const pick = value => { for (const b of box.children) { b.classList.toggle('on', b.dataset.value === value); b.setAttribute('aria-pressed', b.dataset.value === value); } };
       for (const v of values) box.append($('button', {type: 'button', 'aria-pressed': 'false', onclick: () => {
         pick(v.value); set(c, v.value); if (fills.has(c.key)) fills.get(c.key)(v.label);
-      }, 'data-value': v.value}, v.label));
+      }, 'data-value': v.value}, shownLabel(v)));
       pick(answers[c.key]);
       return [box, hints(c)];
     }
@@ -1260,7 +1287,8 @@ function buildForm(session, views, viewer, sent, restored) {
     return s ? s.uid : null;
   }
   function keep() {
-    if (Object.keys(answers).length) keepDraft({session: session.id, series: seriesTarget(), answers, at: Date.now()});
+    if (!typed) return;
+    keepDraft({session: session.id, series: seriesTarget(), answers, at: Date.now()});
   }
   function shownSeries(indexes) {
     for (const card of cards) card.el.classList.toggle('cur', card.matches.some(i => indexes.includes(i)));
