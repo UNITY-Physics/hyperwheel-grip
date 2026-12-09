@@ -727,6 +727,11 @@ APP_PAGE = """<!doctype html>
   .ov.tl { top:4px; left:16px; } .ov.bl { bottom:6px; left:16px; } .ov.br { bottom:6px; right:16px; }
   .slider { padding:4px 16px 12px; }
   .slider input { width:100%; accent-color:#f5f5f7; }
+  /* Brightness and contrast, under the selected image while the Contrast tool is on (in the slice slider's place). */
+  .levels { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:2px 10px;
+            padding:2px 16px 10px; color:#d2d2d7; font-size:12px; }
+  .levels input { width:100%; accent-color:#f5f5f7; margin:0; }
+  .levels .wl { grid-column:1 / -1; text-align:right; color:#a1a1a6; font-variant-numeric:tabular-nums; }
   .nothing { color:#d2d2d7; display:grid; place-items:center; padding:20px; text-align:center; }
 
   /* The form: its own scroll, with Send always in reach. */
@@ -889,7 +894,20 @@ class View {
     this.title = $('div', {class: 'ov tl'}); this.pos = $('div', {class: 'ov bl'}); this.win = $('div', {class: 'ov br'});
     this.screen = $('div', {class: 'screen', tabindex: 0}, this.img, this.title, this.pos, this.win);
     this.slider = $('input', {type: 'range', min: 0, max: 0, value: 0, 'aria-label': 'Slice'});
-    this.el = $('div', {class: 'view'}, this.screen, $('div', {class: 'slider'}, this.slider));
+    this.sliderBox = $('div', {class: 'slider'}, this.slider);
+    // Brightness right: brighter (a lower level). Contrast right: more contrast (a narrower window).
+    this.bright = $('input', {type: 'range', min: 0, max: 1000, value: 500, id: 'b' + (++View.made), 'aria-label': 'Brightness'});
+    this.contrast = $('input', {type: 'range', min: 0, max: 1000, value: 500, id: 'c' + View.made, 'aria-label': 'Contrast'});
+    this.wl = $('span', {class: 'wl'});
+    this.levels = $('div', {class: 'levels', hidden: true},
+      $('label', {for: this.bright.id}, 'Brightness'), this.bright,
+      $('label', {for: this.contrast.id}, 'Contrast'), this.contrast, this.wl);
+    this.bright.addEventListener('input', () => this.setWindow(this.full() * (1 - this.bright.value / 1000), this.window.width));
+    this.contrast.addEventListener('input', () => {
+      const [wide, narrow] = this.widths();
+      this.setWindow(this.window.center, wide * (narrow / wide) ** (this.contrast.value / 1000));
+    });
+    this.el = $('div', {class: 'view'}, this.screen, this.sliderBox, this.levels);
     this.slider.addEventListener('input', () => this.go(+this.slider.value));
     this.screen.addEventListener('wheel', e => this.wheel(e), {passive: false});
     this.screen.addEventListener('pointerdown', e => this.down(e));
@@ -911,7 +929,20 @@ class View {
     if (this.onPick) this.onPick(this);
   }
   clear() { for (const u of this.cache.values()) if (typeof u === 'string') URL.revokeObjectURL(u); this.cache.clear(); }
-  showWindow() { this.win.textContent = 'W ' + Math.round(this.window.width) + ' · L ' + Math.round(this.window.center); }
+  full() { return 2 ** ((this.series && this.series.bits) || 12); }
+  widths() { return [2 * this.full(), this.full() / 256]; }  // the Contrast slider's ends: widest, narrowest
+  showWindow() {
+    const text = 'W ' + Math.round(this.window.width) + ' · L ' + Math.round(this.window.center);
+    this.win.textContent = text; this.wl.textContent = text;
+    const full = this.full(), clamp = v => Math.max(0, Math.min(1000, Math.round(v)));
+    // The sliders follow the window (dragging on the image, Auto, Reset), except the one being moved.
+    if (document.activeElement !== this.bright) this.bright.value = clamp(1000 * (1 - this.window.center / full));
+    if (document.activeElement !== this.contrast) {
+      const [wide, narrow] = this.widths();
+      this.contrast.value = clamp(1000 * Math.log(wide / Math.max(1, this.window.width)) / Math.log(wide / narrow));
+    }
+  }
+  showLevels(on) { this.levels.hidden = !on; this.sliderBox.hidden = on; }
   async load(n) {
     const key = frameUrl(this.series.slices[n], this.window);
     if (this.cache.has(key)) return this.cache.get(key);
@@ -1009,6 +1040,7 @@ class View {
   up(e) { this.pointers.delete(e.pointerId); this.start = null; }
 }
 
+View.made = 0;
 let tool = 'scroll';
 let activeView = null;
 
@@ -1266,7 +1298,9 @@ async function openSession(id, restore) {
     }
     if (current) current.shownSeries(views.map(v => v.index));
   };
-  const setActive = v => { active = activeView = v; views.forEach(x => x.el.classList.toggle('active', x === v)); shown(); };
+  const setActive = v => { active = activeView = v; views.forEach(x => x.el.classList.toggle('active', x === v)); shown(); levels(); };
+  // With the Contrast tool, the selected image shows Brightness and Contrast sliders in its slice slider's place.
+  const levels = () => views.forEach(v => v.showLevels(tool === 'contrast' && v === (active || views[0])));
   // Linked scrolling: side by side, the other image follows the slice (by position in the body when both series
   // face the same way, else the same fraction through the stack), zoom and move. Contrast stays each side's own.
   const link = {on: true, offset: 0};
@@ -1331,7 +1365,7 @@ async function openSession(id, restore) {
   for (const [k, label] of [['scroll', 'Scroll'], ['contrast', 'Contrast'], ['move', 'Move']])
     seg.append($('button', {type: 'button', class: k === tool ? 'on' : '', onclick: e => {
       tool = k; for (const b of seg.children) b.classList.toggle('on', b === e.currentTarget);
-      autoButton.hidden = k !== 'contrast'; }}, label));
+      autoButton.hidden = k !== 'contrast'; levels(); }}, label));
   const compare = $('button', {type: 'button', class: 'pill', onclick: () => {
     if (views.length === 1) {
       two(); views[1].pick(Math.min(views[0].index + 1, session.series.length - 1));

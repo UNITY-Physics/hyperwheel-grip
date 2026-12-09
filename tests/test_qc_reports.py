@@ -45,7 +45,7 @@ def test_a_session_form_becomes_one_line_with_the_parsers_columns_in_its_order()
     assert line["motion_AXI_T1"] == "bad" and line["other_AXI_T1"] == "bad" and line["noise_AXI_T1"] == "good"
     assert line["motion_AXI_T2"] == ""  # good quality and nothing ticked: no artefact columns, as the parser
     assert line["QC_all_T1"] == "unsure"
-    assert line["QC_all_T2"] == "incomplete"  # as the parser: its blank quality_T2 column makes T2 incomplete
+    assert line["QC_all_T2"] == "passed"  # all three T2s good: the plain quality_T2 column no longer counts
     assert "=SUM" not in text  # free text isn't one of the table's columns, and no cell can run as a formula
 
 
@@ -62,7 +62,7 @@ def test_a_series_form_fills_its_series_columns():
     series = {"uid": "1.2.3.4", "number": "7", "description": "T2 (COR, Fast) -NOT FOR DIAGNOSTIC USE"}
     [line] = parsed(qccsv.table([body({"quality": "2", "motion": "1", "zipper": "0"}, form="qc", series=series)]))
     assert line["quality_COR_T2"] == "bad" and line["motion_COR_T2"] == "unsure" and line["zipper_COR_T2"] == "good"
-    assert line["reviewer_type"] == "" and line["QC_all_T2"] == "incomplete"
+    assert line["reviewer_type"] == "" and line["QC_all_T2"] == "incomplete"  # AXI and SAG not rated on this form
 
 
 # ---- filed with its session: the JSON and its CSV, both to GRIP ---------------------------------------------
@@ -188,3 +188,18 @@ def test_a_csv_line_that_cant_be_made_never_holds_back_the_forms_json(env, monke
     up.run_once()
     assert "qc_clinical-qc_20270115_080000.json" in env.fake.study_for(study.study_uid).raw
     assert qccsv._label("inf") is None and qccsv._label("1e999") is None
+
+
+def test_qc_all_t2_is_incomplete_only_when_an_orientation_is_blank():
+    def t2(answers):
+        return parsed(qccsv.table([body(answers)]))[0]["QC_all_T2"]
+    assert t2({"quality_t2_axi": "0", "quality_t2_cor": "1", "quality_t2_sag": "0"}) == "unsure"
+    assert t2({"quality_t2_axi": "0", "quality_t2_cor": "2", "quality_t2_sag": "0"}) == "failed"
+    assert t2({"quality_t2_axi": "0", "quality_t2_cor": "0"}) == "incomplete"  # SAG blank
+
+
+def test_the_contrast_tool_has_brightness_and_contrast_sliders_on_the_selected_side():
+    js = qcpage.APP_JS
+    assert "'aria-label': 'Brightness'" in js and "'aria-label': 'Contrast'" in js
+    assert "showLevels(tool === 'contrast' && v === (active || views[0]))" in js  # the selected side only
+    assert "this.full() * (1 - this.bright.value / 1000)" in js  # right: a lower level, so brighter
