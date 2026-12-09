@@ -958,22 +958,30 @@ class View {
     return q => { let seen = 0; for (let v = 0; v < 256; v++) { seen += counts[v]; if (seen >= q * total) return v; } return 255; };
   }
   async measure() {
-    // Where the series' pixel values stop, once per series: over all its bits allow, then again over that part only.
+    // Where the series' pixel values stop, once per series, from its middle slice: over all its bits allow, then
+    // over the part where the values are. If nothing shows over the whole range (a dark 16-bit series), it looks
+    // again over a range 16 times smaller. Not found (Orthanc not answering): the bits' range, tried again later.
     const series = this.series;
     if (!series || !series.slices.length || series.top || series.measuring) return;
     series.measuring = true;
-    const slice = series.slices[this.slice];  // this series' slice, even if another is picked meanwhile
-    let top = 2 ** (series.bits || 12);
+    const slice = series.slices[Math.floor(series.slices.length / 2)];
+    let top = 2 ** (series.bits || 12), found = false;
     try {
-      for (let pass = 0; pass < 2; pass++) {
+      for (let pass = 0; pass < 6; pass++) {
         const at = await this.histogram(top / 2, top, slice);
-        if (!at) break;
-        const found = ((at(0.999) + 1) / 255) * top;
-        if (found >= top * 0.98) break;
-        top = found;
+        if (!at) {
+          if (found || top / 16 < 64) break;
+          top /= 16;
+          continue;
+        }
+        found = true;
+        const next = ((at(0.999) + 1) / 255) * top;
+        if (next >= top * 0.98) break;
+        top = next;
       }
-    } catch (e) { /* kept as its bits allow */ }
-    series.top = Math.max(top, 16); series.measuring = false;
+    } catch (e) { found = false; }
+    if (found) series.top = Math.max(1.25 * top, 16);  // a little above the brightest 0.1%, for the series' own window
+    series.measuring = false;
     if (series === this.series) this.showWindow();
   }
   async load(n) {
