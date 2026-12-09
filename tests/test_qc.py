@@ -95,6 +95,20 @@ def test_answers_are_checked_and_selectboxes_sent_as_a_list_in_the_forms_order()
         qc.clean_answers(c, {k: v for k, v in ok.items() if k != "reviewer_type"})
 
 
+def test_a_sequence_not_acquired_has_no_repeated_question():
+    c = [{"key": "quality_t2_axi", "type": "radio", "required": True,
+          "values": [{"value": "0", "label": "Yes"}, {"value": "3", "label": "Not acquired / NA"}]},
+         {"key": "repeat_t2_axi", "type": "radio", "required": True,
+          "values": [{"value": "0", "label": "No"}, {"value": "1", "label": "Yes"}]},
+         {"key": "quality_t2_axi_repeat", "type": "radio", "required": True, "values": [{"value": "0", "label": "Yes"}],
+          "conditional": {"json": {"==": [{"var": "repeat_t2_axi"}, "1"]}}}]
+    # Not acquired: the required "repeated?" question is hidden, so it's neither asked for nor sent.
+    assert qc.clean_answers(c, {"quality_t2_axi": "3", "repeat_t2_axi": "1", "quality_t2_axi_repeat": "0"}) == \
+        {"quality_t2_axi": "3"}
+    with pytest.raises(qc.FormError):
+        qc.clean_answers(c, {"quality_t2_axi": "0"})
+
+
 def test_a_form_the_pi_cant_show_is_refused_at_setup(tmp_path):
     bad = [{"key": "x", "type": "datetime"}], [{"key": "x", "type": "radio", "values": []}], \
         [{"key": "x", "type": "textfield", "conditional": {"json": {">": [{"var": "y"}, 1]}}}], \

@@ -281,7 +281,7 @@ def visible(components: list[dict], answers: dict) -> list[dict]:
     shown = list(components)
     for _ in range(len(components) + 1):
         data = {c["key"]: answers[c["key"]] for c in shown if c["key"] in answers}
-        now = [c for c in components if _shown(c, data)]
+        now = [c for c in components if _shown(c, data) and not _not_acquired(components, c, data)]
         if [c["key"] for c in now] == [c["key"] for c in shown]:
             return now
         shown = now
@@ -291,6 +291,15 @@ def visible(components: list[dict], answers: dict) -> list[dict]:
 def _shown(c: dict, data: dict) -> bool:
     condition = (c.get("conditional") or {}).get("json")
     return condition is None or _truthy(logic(condition, data))
+
+
+def _not_acquired(components: list[dict], c: dict, data: dict) -> bool:
+    """A "repeated?" question (repeat_<sequence>) is hidden when its sequence is answered Not acquired."""
+    if not c["key"].startswith("repeat_"):
+        return False
+    quality = next((q for q in components if q["key"] == "quality_" + c["key"][len("repeat_"):]), {})
+    return any(v.get("value") == data.get(quality.get("key")) and re.search(r"not acquired", str(v.get("label")), re.I)
+               for v in quality.get("values") or [])
 
 
 def required(c: dict) -> bool:
