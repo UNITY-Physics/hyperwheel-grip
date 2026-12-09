@@ -946,7 +946,7 @@ class View {
   async histogram(center, width, slice = this.series.slices[this.slice]) {
     // A slice rendered with this window: how many pixels at each of the 256 shades, background left out.
     const r = await fetch(frameUrl(slice, {center, width}), {credentials: 'same-origin'});
-    if (!r.ok) return null;
+    if (!r.ok) throw new Error('The Pi answered ' + r.status);  // never taken for a dark slice
     const bitmap = await createImageBitmap(await r.blob());
     const canvas = document.createElement('canvas');
     canvas.width = bitmap.width; canvas.height = bitmap.height;
@@ -1023,7 +1023,7 @@ class View {
     // of what isn't background.
     if (!this.series || !this.series.slices.length) return;
     const full = 2 ** (this.series.bits || 12);
-    const at = await this.histogram(full / 2, full);
+    const at = await this.histogram(full / 2, full).catch(() => null);
     if (!at) return;
     const lo = (at(0.01) / 255) * full, hi = ((at(0.99) + 1) / 255) * full;
     this.setWindow((lo + hi) / 2, Math.max(hi - lo, full / 256));
