@@ -957,13 +957,17 @@ class View {
     if (total < 16) return null;
     return q => { let seen = 0; for (let v = 0; v < 256; v++) { seen += counts[v]; if (seen >= q * total) return v; } return 255; };
   }
-  async measure() {
-    // Where the series' pixel values stop, once per series, from its middle slice: over all its bits allow, then
-    // over the part where the values are. If nothing shows over the whole range (a dark 16-bit series), it looks
-    // again over a range 16 times smaller. Not found (Orthanc not answering): the bits' range, tried again later.
+  measure() {
+    // Where the series' pixel values stop, once per series (Auto waits for it too).
     const series = this.series;
-    if (!series || !series.slices.length || series.top || series.measuring) return;
-    series.measuring = true;
+    if (!series || !series.slices.length || series.top) return Promise.resolve();
+    if (!series.measuring) series.measuring = this.measureNow(series).finally(() => { series.measuring = null; });
+    return series.measuring;
+  }
+  async measureNow(series) {
+    // From its middle slice: over all its bits allow, then over the part where the values are. If nothing shows over
+    // the whole range (a dark 16-bit series), it looks again over a range 16 times smaller. Not found (Orthanc not
+    // answering): the bits' range, tried again later.
     const slice = series.slices[Math.floor(series.slices.length / 2)];
     let top = 2 ** (series.bits || 12), found = false;
     try {
@@ -981,7 +985,6 @@ class View {
       }
     } catch (e) { found = false; }
     if (found) series.top = Math.max(1.25 * top, 16);  // a little above the brightest 0.1%, for the series' own window
-    series.measuring = false;
     if (series === this.series) this.showWindow();
   }
   async load(n) {
@@ -1019,12 +1022,20 @@ class View {
     this.showWindow();
   }
   async auto() {
-    // From this slice's own pixels: rendered over the full range its bits allow, then the 1st to 99th percentile
-    // of what isn't background.
-    if (!this.series || !this.series.slices.length) return;
-    const full = 2 ** (this.series.bits || 12);
-    const at = await this.histogram(full / 2, full).catch(() => null);
-    if (!at) return;
+    // From this slice's own pixels: rendered over the series' measured range (what its bits allow if that couldn't
+    // be measured), then the 1st to 99th percentile of what isn't background. A slice brighter than that range is
+    // read again over all its bits allow, so it's never clipped.
+    const series = this.series, slice = this.slice;
+    if (!series || !series.slices.length) return;
+    await this.measure();
+    if (series !== this.series || slice !== this.slice) return;  // moved on meanwhile: pressed again if wanted
+    let full = this.full();
+    let at = await this.histogram(full / 2, full).catch(() => null);
+    if (at && at(0.99) >= 254 && full < 2 ** (series.bits || 12)) {
+      full = 2 ** (series.bits || 12);
+      at = await this.histogram(full / 2, full).catch(() => null);
+    }
+    if (!at || series !== this.series) return;
     const lo = (at(0.01) / 255) * full, hi = ((at(0.99) + 1) / 255) * full;
     this.setWindow((lo + hi) / 2, Math.max(hi - lo, full / 256));
   }
