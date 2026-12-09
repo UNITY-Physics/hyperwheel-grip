@@ -928,7 +928,9 @@ class View {
     if (this.onPick) this.onPick(this);
   }
   clear() { for (const u of this.cache.values()) if (typeof u === 'string') URL.revokeObjectURL(u); this.cache.clear(); }
-  full() { return 2 ** ((this.series && this.series.bits) || 12); }
+  // The sliders' range: the series' own pixel values once measured (a 16-bit series may only reach a few thousand),
+  // until then what its bits allow.
+  full() { return (this.series && (this.series.top || 2 ** (this.series.bits || 12))) || 4096; }
   widths() { return [2 * this.full(), this.full() / 256]; }  // the Contrast slider's ends: widest, narrowest
   showWindow() {
     this.win.textContent = 'W ' + Math.round(this.window.width) + ' · L ' + Math.round(this.window.center);
@@ -940,7 +942,39 @@ class View {
       this.contrast.value = clamp(1000 * Math.log(wide / Math.max(1, this.window.width)) / Math.log(wide / narrow));
     }
   }
-  showLevels(on) { this.levels.hidden = !on; this.sliderBox.hidden = on; }
+  showLevels(on) { this.levels.hidden = !on; this.sliderBox.hidden = on; if (on) this.measure(); }
+  async histogram(center, width) {
+    // This slice rendered with this window: how many pixels at each of the 256 shades, background left out.
+    const r = await fetch(frameUrl(this.series.slices[this.slice], {center, width}), {credentials: 'same-origin'});
+    if (!r.ok) return null;
+    const bitmap = await createImageBitmap(await r.blob());
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width; canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d'); ctx.drawImage(bitmap, 0, 0);
+    const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const counts = new Array(256).fill(0); let total = 0;
+    for (let n = 0; n < px.length; n += 4) if (px[n] > 2) { counts[px[n]]++; total++; }
+    if (total < 16) return null;
+    return q => { let seen = 0; for (let v = 0; v < 256; v++) { seen += counts[v]; if (seen >= q * total) return v; } return 255; };
+  }
+  async measure() {
+    // Where the series' pixel values stop, once per series: over all its bits allow, then again over that part only.
+    const series = this.series;
+    if (!series || !series.slices.length || series.top || series.measuring) return;
+    series.measuring = true;
+    let top = 2 ** (series.bits || 12);
+    try {
+      for (let pass = 0; pass < 2; pass++) {
+        const at = await this.histogram(top / 2, top);
+        if (!at) break;
+        const found = ((at(0.999) + 1) / 255) * top;
+        if (found >= top * 0.98) break;
+        top = found;
+      }
+    } catch (e) { /* kept as its bits allow */ }
+    series.top = Math.max(top, 16); series.measuring = false;
+    if (series === this.series) this.showWindow();
+  }
   async load(n) {
     const key = frameUrl(this.series.slices[n], this.window);
     if (this.cache.has(key)) return this.cache.get(key);
@@ -980,17 +1014,8 @@ class View {
     // of what isn't background.
     if (!this.series || !this.series.slices.length) return;
     const full = 2 ** (this.series.bits || 12);
-    const r = await fetch(frameUrl(this.series.slices[this.slice], {center: full / 2, width: full}), {credentials: 'same-origin'});
-    if (!r.ok) return;
-    const bitmap = await createImageBitmap(await r.blob());
-    const canvas = document.createElement('canvas');
-    canvas.width = bitmap.width; canvas.height = bitmap.height;
-    const ctx = canvas.getContext('2d'); ctx.drawImage(bitmap, 0, 0);
-    const px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-    const counts = new Array(256).fill(0); let total = 0;
-    for (let n = 0; n < px.length; n += 4) if (px[n] > 2) { counts[px[n]]++; total++; }
-    if (total < 16) return;
-    const at = q => { let seen = 0; for (let v = 0; v < 256; v++) { seen += counts[v]; if (seen >= q * total) return v; } return 255; };
+    const at = await this.histogram(full / 2, full);
+    if (!at) return;
     const lo = (at(0.01) / 255) * full, hi = ((at(0.99) + 1) / 255) * full;
     this.setWindow((lo + hi) / 2, Math.max(hi - lo, full / 256));
   }
