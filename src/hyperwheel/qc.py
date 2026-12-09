@@ -380,16 +380,26 @@ def submit(store: Store, staging: Path, *, study: Study, project_name: str, data
         "answers": answers,
     }
     data = (json.dumps(body, indent=2, ensure_ascii=False) + "\n").encode()
-    line = qccsv.table([body]).encode()
+    try:
+        line = qccsv.table([body]).encode()
+    except Exception as e:  # noqa: BLE001 - the JSON, the full record, goes up whatever happens to its CSV line
+        line = None
+        log.error("study %s: the CSV line of QC form %s couldn't be made (%s). Its JSON goes up without it",
+                  study.study_uid, name, e)
     path, csv_path = folder / name, folder / csv_name(form, study, now)
     folder.mkdir(parents=True, exist_ok=True)
     write_durably(path, data, 0o640)
-    write_durably(csv_path, line, 0o640)
+    if line is not None:
+        write_durably(csv_path, line, 0o640)
     with store.transaction():  # all or nothing: a form from the inbox is never filed twice
         f = store.add_file(kind="rrdf", name=name, state="pulled", study_id=study.id, path=str(path),
                            size=len(data), sha256=hashlib.sha256(data).hexdigest())
-        store.add_file(kind="rrdf", name=csv_path.name, state="pulled", study_id=study.id, path=str(csv_path),
-                       size=len(line), sha256=hashlib.sha256(line).hexdigest())
+        if line is not None:
+            store.add_file(kind="rrdf", name=csv_path.name, state="pulled", study_id=study.id, path=str(csv_path),
+                           size=len(line), sha256=hashlib.sha256(line).hexdigest())
+        else:
+            store.raise_flag("QC_CSV_FAILED", f"The CSV line of QC form {name} couldn't be made, so only its JSON "
+                             "went to GRIP. Ask your Hyperwheel admin.", study_id=study.id, level="flag")
         store.add_qc_review(study.id, f.id, form, (series or {}).get("uid"), reviewer, now, inbox_name,
                             json.dumps(body, ensure_ascii=False))
     log.info("study %s: QC form %s from the QC page, queued for GRIP as %s", study.study_uid, form, name)

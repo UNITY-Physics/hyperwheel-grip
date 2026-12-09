@@ -58,7 +58,7 @@ def _label(answer: object) -> str | None:
     """'0', '1', '2' -> good, unsure, bad, else None (the parser's ``_to_label``)."""
     try:
         return LABELS.get(int(float(str(answer).strip())))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

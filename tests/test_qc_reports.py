@@ -174,3 +174,17 @@ def test_the_page_downloads_the_report_and_says_it_is_for_research_only(page):
     assert "For research quality review only. Not for diagnosis." in qcpage.APP_PAGE
     assert "Download QC report (CSV)" in qcpage.APP_JS and "/qc/api/report" in qcpage.APP_JS
     assert p.report(PROJECT).decode().startswith("Subject Label,Session Label,")
+
+
+def test_a_csv_line_that_cant_be_made_never_holds_back_the_forms_json(env, monkeypatch):
+    study, up = _uploaded_study(env)
+    monkeypatch.setattr(qccsv, "table", lambda bodies: 1 / 0)
+    qc.submit(env.store, env.site.staging_dir, study=study, project_name=PROJECT, dataset="site-a-client", pi="test",
+              form="clinical-qc", form_sha256="ab" * 32, answers={"quality_t2_axi": "inf"}, reviewer="Dr A",
+              patient_id=PATIENT_ID, series=None, now=env.clock())
+    assert [f.name for f in env.store.files(study.id, kind="rrdf") if qc.is_qc_file(f)] == [
+        "qc_clinical-qc_20270115_080000.json"]
+    assert any(fl.code == "QC_CSV_FAILED" for fl in env.store.open_flags(study_id=study.id))
+    up.run_once()
+    assert "qc_clinical-qc_20270115_080000.json" in env.fake.study_for(study.study_uid).raw
+    assert qccsv._label("inf") is None and qccsv._label("1e999") is None
