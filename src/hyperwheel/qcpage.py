@@ -841,8 +841,7 @@ const remembered = () => {
 const remember = name => { try { localStorage.setItem('qc-reviewer', JSON.stringify({signin, name})); } catch (e) { /* private browsing */ } };
 const forget = () => { try { localStorage.removeItem('qc-reviewer'); } catch (e) { /* private browsing */ } };
 try { if (JSON.parse(localStorage.getItem('qc-reviewer') || '{}').signin !== signin) forget(); } catch (e) { forget(); }
-// Answers are kept on this device as they are typed (Safari on an iPad reloads tabs, a sign-in runs out) and put
-// back when the session is opened again. Dropped after Send or sign-out.
+// Answers typed when the sign-in runs out are kept on this device and put back after signing in again.
 const draft = () => {  // for one hour at most: after that the next reviewer starts with an empty form
   try { const d = JSON.parse(localStorage.getItem('qc-draft') || 'null'); return d && Date.now() - d.at < 3600e3 ? d : null; }
   catch (e) { return null; }
@@ -1143,12 +1142,13 @@ function hints(c) {
 
 function buildForm(session, views, viewer, sent, restored) {
   const answers = Object.assign({}, restored);
-  // "Was the ... sequence repeated?" from the series the Pi has (as First and Repeat side by side): two runs or
-  // more is Yes, one is No, none leaves it blank. The reviewer can still change it.
+  // "Was the ... sequence repeated?" from the series the Pi has (as First and Repeat side by side), only when every
+  // matched series has the very same name: one is No, two or more is Yes. Otherwise blank. Still editable.
   for (const c of form.components) {
     const seq = c.type === 'radio' && c.key.startsWith('repeat_') && sequenceOf(c.key);
     if (!seq || answers[c.key] !== undefined) continue;
-    const runs = seriesFor(seq, session.series).length;
+    const matched = seriesFor(seq, session.series).map(i => session.series[i].label);
+    const runs = new Set(matched).size === 1 ? matched.length : 0;
     const yes = (c.values || []).find(v => /^\s*yes\s*$/i.test(v.label)), no = (c.values || []).find(v => /^\s*no\s*$/i.test(v.label));
     const v = runs > 1 ? yes : runs === 1 ? no : null;
     if (v) answers[c.key] = v.value;
@@ -1170,7 +1170,8 @@ function buildForm(session, views, viewer, sent, restored) {
   if (sent) scroll.append($('div', {class: 'sent'}, '✓ ', $('b', {}, 'Sent by ' + sent.name + ' at ' + sent.at + '.'),
                                     ' It goes to GRIP with this session. You can send another.'));
   if (restored && Object.keys(restored).length) scroll.append($('div', {class: 'restored', role: 'status'},
-    reviewer.value ? 'Your answers are back. Check them, then press Send.' : 'Your answers are back. Choose your name, check them, then press Send.'));
+    reviewer.value ? 'Your answers are back. Check them, then press Send to GRIP.'
+                   : 'Your answers are back. Choose your name, check them, then press Send to GRIP.'));
   if (session.reviews.length) scroll.append($('div', {class: 'already'}, 'QC sent for this session:',
     $('ul', {}, session.reviews.map(r => $('li', {}, r.form + ' by ' + r.reviewer + ', ' + r.at +
       (r.series ? ' (series ' + ((session.series.find(s => s.uid === r.series) || {}).number || '?') + ')' : ''))))));
@@ -1182,7 +1183,7 @@ function buildForm(session, views, viewer, sent, restored) {
 
   const answered = c => answers[c.key] !== undefined;
   let typed = !!restored;  // only answers the reviewer gave are kept, not the filled-in "repeated?" ones alone
-  const set = (c, value) => { if (value === undefined) delete answers[c.key]; else answers[c.key] = value; typed = true; refresh(); keep(); };
+  const set = (c, value) => { if (value === undefined) delete answers[c.key]; else answers[c.key] = value; typed = true; refresh(); };
   function input(c) {
     if (c.type === 'radio') {
       // A repeat was acquired, so its quality question has no Not acquired. Acquisition 1/2 read as First/Repeat.
@@ -1287,7 +1288,7 @@ function buildForm(session, views, viewer, sent, restored) {
   }
   function keep() {
     if (!typed) return;
-    keepDraft({session: session.id, series: seriesTarget(), answers, at: Date.now(), open: true});
+    keepDraft({session: session.id, series: seriesTarget(), answers, at: Date.now()});
   }
   function shownSeries(indexes) {
     for (const card of cards) card.el.classList.toggle('cur', card.matches.some(i => indexes.includes(i)));
@@ -1313,7 +1314,7 @@ function buildForm(session, views, viewer, sent, restored) {
     try {
       const r = await api('submit', {method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({session: session.id, series: seriesTarget(), reviewer: name, answers: out})});
-      remember(name); dropDraft();
+      remember(name);
       session.reviews = r.reviews;
       const fresh = buildForm(session, views, viewer, {name, at: r.sent_at});
       el.replaceWith(fresh.el); current = fresh;
@@ -1330,7 +1331,6 @@ function buildForm(session, views, viewer, sent, restored) {
 let current = null;
 
 async function openSession(id, restore) {
-  if (!restore) { const d = draft(); if (d && d.session === id) restore = d; }  // answers typed here before, not sent
   main.className = ''; main.replaceChildren($('p', {class: 'page muted'}, 'Loading ...'));
   let session;
   try {
@@ -1463,6 +1463,7 @@ async function openSession(id, restore) {
   main.className = 'session';
   main.replaceChildren(rail, viewer, current.el);
   if (session.series.length) views[0].pick(Math.max(0, session.series.findIndex(s => restore && s.uid === restore.series)));
+  if (restore) dropDraft();
 }
 
 document.addEventListener('keydown', e => {
@@ -1473,11 +1474,8 @@ document.addEventListener('keydown', e => {
   if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { view.go(view.slice - 1); e.preventDefault(); }
   if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { view.go(view.slice + 1); e.preventDefault(); }
 });
-back.addEventListener('click', () => {  // the answers stay for this session, but a reload shows the list
-  const d = draft(); if (d) keepDraft(Object.assign(d, {open: false}));
-  activeView = null; current = null; showSessions();
-});
+back.addEventListener('click', () => { activeView = null; current = null; showSessions(); });
 const kept = draft();
 if (!kept) dropDraft();
-if (kept && kept.session != null && kept.open !== false) openSession(kept.session, kept); else showSessions();
+if (kept && kept.session != null) openSession(kept.session, kept); else showSessions();
 """
