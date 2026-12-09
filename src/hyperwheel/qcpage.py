@@ -716,7 +716,8 @@ APP_PAGE = """<!doctype html>
   .gap { width:10px; }
   .views { display:grid; grid-template-columns:minmax(0,1fr); gap:2px; min-height:0; }
   .views.two { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
-  .view { display:grid; grid-template-rows:minmax(0,1fr) auto; min-height:0; min-width:0; }
+  /* The controls under each image keep one height (slice slider, or the two level sliders), so side by side lines up. */
+  .view { display:grid; grid-template-rows:minmax(0,1fr) 52px; min-height:0; min-width:0; }
   .screen { position:relative; overflow:hidden; touch-action:none; user-select:none; -webkit-user-select:none;
             outline:none; min-height:0; }
   .views.two .view.active .screen { box-shadow:inset 0 0 0 2px var(--blue); }
@@ -725,13 +726,12 @@ APP_PAGE = """<!doctype html>
   .ov { position:absolute; color:#d2d2d7; font-size:12px; font-variant-numeric:tabular-nums;
         text-shadow:0 1px 2px #000; pointer-events:none; }
   .ov.tl { top:4px; left:16px; } .ov.bl { bottom:6px; left:16px; } .ov.br { bottom:6px; right:16px; }
-  .slider { padding:4px 16px 12px; }
+  .slider { padding:0 16px; display:flex; align-items:center; }
   .slider input { width:100%; accent-color:#f5f5f7; }
   /* Brightness and contrast, under the selected image while the Contrast tool is on (in the slice slider's place). */
-  .levels { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:2px 10px;
-            padding:2px 16px 10px; color:#d2d2d7; font-size:12px; }
+  .levels { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; align-content:center;
+            gap:4px 10px; padding:0 16px; color:#d2d2d7; font-size:12px; }
   .levels input { width:100%; accent-color:#f5f5f7; margin:0; }
-  .levels .wl { grid-column:1 / -1; text-align:right; color:#a1a1a6; font-variant-numeric:tabular-nums; }
   .nothing { color:#d2d2d7; display:grid; place-items:center; padding:20px; text-align:center; }
 
   /* The form: its own scroll, with Send always in reach. */
@@ -898,10 +898,9 @@ class View {
     // Brightness right: brighter (a lower level). Contrast right: more contrast (a narrower window).
     this.bright = $('input', {type: 'range', min: 0, max: 1000, value: 500, id: 'b' + (++View.made), 'aria-label': 'Brightness'});
     this.contrast = $('input', {type: 'range', min: 0, max: 1000, value: 500, id: 'c' + View.made, 'aria-label': 'Contrast'});
-    this.wl = $('span', {class: 'wl'});
     this.levels = $('div', {class: 'levels', hidden: true},
       $('label', {for: this.bright.id}, 'Brightness'), this.bright,
-      $('label', {for: this.contrast.id}, 'Contrast'), this.contrast, this.wl);
+      $('label', {for: this.contrast.id}, 'Contrast'), this.contrast);
     this.bright.addEventListener('input', () => this.setWindow(this.full() * (1 - this.bright.value / 1000), this.window.width));
     this.contrast.addEventListener('input', () => {
       const [wide, narrow] = this.widths();
@@ -932,8 +931,7 @@ class View {
   full() { return 2 ** ((this.series && this.series.bits) || 12); }
   widths() { return [2 * this.full(), this.full() / 256]; }  // the Contrast slider's ends: widest, narrowest
   showWindow() {
-    const text = 'W ' + Math.round(this.window.width) + ' · L ' + Math.round(this.window.center);
-    this.win.textContent = text; this.wl.textContent = text;
+    this.win.textContent = 'W ' + Math.round(this.window.width) + ' · L ' + Math.round(this.window.center);
     const full = this.full(), clamp = v => Math.max(0, Math.min(1000, Math.round(v)));
     // The sliders follow the window (dragging on the image, Auto, Reset), except the one being moved.
     if (document.activeElement !== this.bright) this.bright.value = clamp(1000 * (1 - this.window.center / full));

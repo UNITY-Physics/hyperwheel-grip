@@ -8,8 +8,9 @@ the parser's output.
   Repeats aren't in the table (the JSON next to it has them).
 - A series form (QC) follows the parser's file-level pivot in ``app/main.py``: the series becomes AXI_T2, COR_T2 and
   so on (``simplify_label``), and each answer 0, 1, 2 becomes good, unsure, bad in that series' column.
-- ``QC_all_T1`` and ``QC_all_T2`` follow ``app/main.py``, step 8 (with the parser's fix that leaves the
-  orientation-less ``quality_T2`` column out of the "incomplete" check, as ``session_level.py`` does): T2 is
+- ``QC_all_T1`` and ``QC_all_T2`` follow ``app/main.py``, step 8, with the fix proposed in the parser's PR #2 (not
+  merged yet), which leaves the orientation-less ``quality_T2`` column out of the "incomplete" check, as
+  ``session_level.py`` does. Until the parser has it, its own output still says "incomplete" there. T2 is
   "incomplete" when the AXI, COR or SAG quality is blank, and the other rules look at every quality column.
 - ``reviewer_email`` is the reviewer's email if the data manager added one, otherwise the name.
 - A cell starting with = + - or @ gets a ' in front, so a spreadsheet shows it as text and never runs it.
