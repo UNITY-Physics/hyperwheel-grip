@@ -516,3 +516,32 @@ def test_rewriting_the_patient_id_changes_no_other_byte():
     _, data = make_dicom(generate_uid(), generate_uid(), patient_id="")
     assert with_patient_id(data, "") == data  # written back as read: only the ID's own bytes can change
     assert pydicom.dcmread(io.BytesIO(with_patient_id(data, "R2-0042"))).PatientID == "R2-0042"
+
+
+def test_a_session_part_of_which_went_with_the_blank_id_isnt_split(env, monkeypatch):
+    monkeypatch.setattr("hyperwheel.checks.id_from_name", lambda info: None)  # as the release before this one
+    uid = scan(env, n=1, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    monkeypatch.undo()
+    scan(env, n=1, study_uid=uid, patient_id="", patient_name="R2-0042")  # a late image, after the update
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert [d.get("PatientID") for d in staged(env, study)] == ["", ""] and study.patient_id == ""
+    assert "PATIENT_ID_FROM_NAME" not in codes(env, study)
+
+
+def test_a_name_the_file_cant_hold_is_not_written_as_question_marks(env):
+    uid = scan(env, n=1, patient_id="", patient_name="Zoë")  # the file declares no character set
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    f = env.store.files(study.id, kind="dicom")[0]
+    assert Path(f.path).read_bytes() == env.orthanc.instances[f.orthanc_instance_id][0]
+    assert "PATIENT_ID_NOT_FILLED" in codes(env, study) and study.state == "ready"
+
+
+@pytest.mark.parametrize("name", ["", "^ ^", "0", "A" * 65, "R2\\0042"])
+def test_a_name_that_cant_be_an_id_isnt_used(name):
+    from hyperwheel.dicominfo import InstanceInfo
+    fields = {f: None for f in InstanceInfo.__dataclass_fields__}
+    assert checks.id_from_name(InstanceInfo(**{**fields, "patient_id": "", "patient_name": name})) is None
+    assert checks.id_from_name(InstanceInfo(**{**fields, "patient_id": "0", "patient_name": " R2-0042^"})) == "R2-0042"

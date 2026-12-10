@@ -2,14 +2,15 @@
 
 Only unsafe problems hold anything back (mixed logins in one study hold the
 study; a bad UID is held on its own). Everything
-else is a flag for the data manager: the data still goes to GRIP unchanged,
+else is a flag for the data manager: the data still goes to GRIP unchanged (but for the one change below),
 because data managers fix subjects and sessions in GRIP.
 
 Flag texts are written for data managers and carry no patient data: {id} and {name} in a text are filled in
 from the session by the Upload Monitor, so nothing is kept in a flag once the session's details are dropped.
 
-One change is made: a blank Patient ID (or 0) is filled in from the Patient Name, which the scanner always has
-(``id_from_name``). Only Patient ID changes, in the staged copy, so every UID still matches the RRDF.
+One change is made: a blank Patient ID (or 0) is filled in from the Patient Name, a mandatory field on the scanner
+(``id_from_name``). Only Patient ID changes, in the staged copy, so every UID still matches the RRDF. A session
+part of which already went with the blank ID isn't filled in, so it isn't split across two subjects on GRIP.
 """
 
 from __future__ import annotations
@@ -89,10 +90,10 @@ def near_miss(a: str, b: str) -> bool:
 
 
 def study_issues(store: Store, study: Study, instances: list[InstanceInfo], site: SiteConfig,
-                 project: Project) -> list[Issue]:
+                 project: Project, filled: str | None = None) -> list[Issue]:
+    """The flags for a session. ``filled``: the Patient ID the Pi filled in from the name, if it did."""
     issues: list[Issue] = []
     first = instances[0]
-    filled = id_from_name(first)
     pid = filled or first.patient_id or ""
     clean = pid.strip()
 

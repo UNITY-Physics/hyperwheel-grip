@@ -206,6 +206,8 @@ class Organiser:
         if study.project is None:
             study = self.store.update_study(study.id, project=project.name)
         filled = checks.id_from_name(infos[0])
+        if filled and study.patient_id != filled and self.store.files(study.id, kind="dicom"):
+            filled = None  # images of it already went with the blank ID: the rest go the same way, not split
         if filled and study.patient_id != filled:
             study = self.store.update_study(study.id, patient_id=filled)
             log.info("study %s: the Patient ID was blank, so the Patient Name is sent as the ID", uid)
@@ -218,7 +220,7 @@ class Organiser:
         if study.state == "stable":
             study = self.store.move_study(study.id, "checking")
         if study.state in ("checking", "held"):
-            checks.apply(self.store, study, checks.study_issues(self.store, study, infos, self.site, project),
+            checks.apply(self.store, study, checks.study_issues(self.store, study, infos, self.site, project, filled),
                          [c for c in checks.STUDY_CHECK_CODES if c != "MIXED_LOGINS"])
             self.store.clear_study_flags(study.id, ["MIXED_LOGINS"])
             if not any(f.level == "hold" for f in self.store.open_flags(study_id=study.id) if f.file_id is None):
@@ -321,9 +323,13 @@ class Organiser:
 def with_patient_id(data: bytes, patient_id: str) -> bytes:
     """The same DICOM file with only its Patient ID changed: every UID, tag and the pixel data as they were."""
     ds = pydicom.dcmread(io.BytesIO(data))
+    if not patient_id.isascii() and "SpecificCharacterSet" not in ds:
+        raise ValueError("the name has characters the file declares no character set for")
     ds.PatientID = patient_id
     out = io.BytesIO()
     ds.save_as(out, enforce_file_format=False)  # written like the original (its preamble and transfer syntax)
+    if pydicom.dcmread(io.BytesIO(out.getvalue())).PatientID != patient_id:  # e.g. written as ??? in its charset
+        raise ValueError("the ID doesn't read back as written")
     return out.getvalue()
 
 
