@@ -218,7 +218,7 @@ def test_failed_purge_is_retried(env):
     assert env.store.study_by_uid(uid).state == "purged"
 
 
-def test_archive_after_watch_period_drops_patient_data(env):
+def test_archive_after_watch_period_drops_patient_data_but_the_id_for_the_uploads_report(env):
     uid = scan(env, n=1)
     organiser(env).follow()
     study = env.store.study_by_uid(uid)
@@ -229,7 +229,12 @@ def test_archive_after_watch_period_drops_patient_data(env):
     env.advance(8 * 86400)
     organiser(env).housekeeping()
     study = env.store.study(study.id)
-    assert study.state == "archived" and study.patient_id is None and study.patient_name is None
+    assert study.state == "archived" and study.patient_name is None and study.patient_sex is None
+    assert study.patient_id == PATIENT_ID  # kept until its dataset is removed, for hyperwheel uploads report
+    # Used for nothing else: a new session with the same ID on the same day isn't flagged against it.
+    again = scan(env, n=1)
+    organiser(env).follow()
+    assert "SAME_ID_SAME_DAY" not in codes(env, env.store.study_by_uid(again))
 
 
 def test_patient_data_not_logged(env, caplog):

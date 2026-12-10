@@ -117,3 +117,17 @@ def test_from_the_command_line_only_the_csv_goes_to_standard_output(env, monkeyp
     assert entry.main(["--site", str(site), "--routing", str(routing), "uploads", "report"]) == 0
     rows = list(csv.reader(io.StringIO(capsys.readouterr().out)))
     assert rows[0] == uploadsreport.HEADER and [r[3] for r in rows[1:]] == ["DICOM", "RRDF"]
+
+
+def test_a_session_archived_long_ago_still_has_its_subject_label(env):
+    from hyperwheel.organiser import Organiser
+    env.advance(-90 * DAY)  # received 2026-10-17
+    study = env.stage_study(n_dicom=1, raw_sizes=())
+    env.store.move_study(study.id, "uploading")
+    env.store.update_study(study.id, stable_at=env.clock())
+    env.store.move_study(study.id, "uploaded")
+    env.advance(90 * DAY)
+    Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).housekeeping()  # archives it
+    assert env.store.study(study.id).state == "archived"
+    rows = report(env, [PROJECT, "2026-10-17", "2026-10-17"])[1]
+    assert rows[1][:3] == [PATIENT_ID, "2026-10-27_13_28_02", "2026-10-27T13:28:02"]

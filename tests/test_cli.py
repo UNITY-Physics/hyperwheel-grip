@@ -25,7 +25,7 @@ What you can do on this Pi:
   hyperwheel qc reviewers add      Add a reviewer, with an optional email (asks your password)
   hyperwheel qc reviewers remove   Remove a reviewer (asks your password)
   hyperwheel qc report             Every QC form sent for a dataset, as a CSV (asks your password)
-  hyperwheel uploads report        Add a dataset and two dates: each file of its sessions, and is it on GRIP (a CSV)
+  hyperwheel uploads report        Each file of a dataset's sessions between two dates, and whether it's on GRIP
   hyperwheel update status         Which version is running, and is an update waiting
 
 Type them just as shown. Hyperwheel asks for your password when it needs it."""

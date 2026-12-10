@@ -279,8 +279,9 @@ class Organiser:
         cutoff = self.clock() - self.site.rrdf.watch_days * 86400
         for study in self.store.studies(states=("uploaded",)):
             if study.stable_at is not None and study.stable_at < cutoff:
-                # Nothing of this study is left on the Pi; keep no patient data either.
-                self.store.move_study(study.id, "archived", patient_id=None, patient_name=None, patient_sex=None,
+                # Nothing of this study is left on the Pi, and no patient data but its Patient ID, kept for
+                # "hyperwheel uploads report" until its dataset is removed (the Upload Monitor shows the last week).
+                self.store.move_study(study.id, "archived", patient_name=None, patient_sex=None,
                                       patient_birth_date=None)
         try:  # display only, so a failure never stops the rest of housekeeping
             self.store.delete_cursors(ARRIVED, keep={f"{ARRIVED}{s.id}" for s in self.store.studies(

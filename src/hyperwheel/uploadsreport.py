@@ -8,9 +8,9 @@ Read-only: it opens the state store read-only and changes nothing. The data-mana
 through sudo with exactly the words ``hyperwheel uploads report`` (no wildcards in the sudo rule), so the
 dataset and dates reach it as one line on standard input (see ``cli.run_as_root``).
 
-The Pi keeps every session's and file's record until its dataset is removed from the Pi (or the card is
-flashed again), but a session's Patient ID only until it's archived, a week after it arrived: older sessions
-have an empty Subject Label.
+The Pi keeps every session's and file's record, its Patient ID included, until its dataset is removed from the
+Pi (or the card is flashed again), so the report covers any period since then. An archived session's Patient ID
+is kept for this report only: the Upload Monitor shows the last week.
 """
 
 from __future__ import annotations

@@ -35,7 +35,7 @@ DATA_MANAGER = (
     ("qc reviewers add", "Add a reviewer, with an optional email (asks your password)"),
     ("qc reviewers remove", "Remove a reviewer (asks your password)"),
     ("qc report", "Every QC form sent for a dataset, as a CSV (asks your password)"),
-    ("uploads report", "Add a dataset and two dates: each file of its sessions, and is it on GRIP (a CSV)"),
+    ("uploads report", "Each file of a dataset's sessions between two dates, and whether it's on GRIP"),
     ("update status", "Which version is running, and is an update waiting"),
 )
 # Shown only until the Pi is set up (the sudo rule allows it only until then, without a password).

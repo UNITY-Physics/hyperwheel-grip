@@ -90,7 +90,8 @@ def study_issues(store: Store, study: Study, instances: list[InstanceInfo], site
 
     if clean and clean != site.phantom_patient_id:
         for other in store.studies():
-            if other.id == study.id or other.project != study.project or (other.patient_id or "").strip() != clean:
+            if (other.id == study.id or other.project != study.project or other.state == "archived"
+                    or (other.patient_id or "").strip() != clean):  # an archived ID is kept for the report only
                 continue
             label = f"{other.study_date}_{(other.study_time or '')[:6]}"
             if other.study_date and other.study_date == study.study_date:
