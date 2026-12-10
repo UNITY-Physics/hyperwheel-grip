@@ -5,7 +5,10 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import sqlite3
 from dataclasses import replace
+
+import pytest
 
 from conftest import PATIENT_ID, PROJECT
 from pydicom.uid import generate_uid
@@ -81,11 +84,22 @@ def test_the_words_come_on_stdin_through_sudo_and_mistakes_say_how_to_type_it(en
     assert "There's no dataset 'Nobody' on this Pi." in err.err
 
 
-def test_it_changes_nothing(env):
+def test_it_changes_nothing(env, monkeypatch):
     env.stage_study(n_dicom=2)
     env.store.close()
     before = hashlib.sha256(env.site.state_db.read_bytes()).hexdigest()
-    assert report(env, [PROJECT, "2026-12-01", "2026-12-31"])[0] == 0
+    opened = []
+
+    class Watched(uploadsreport.Store):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            opened.append(kw.get("readonly"))
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):  # the database itself refuses a write
+                self._db.execute("UPDATE studies SET state = 'held'")
+
+    monkeypatch.setattr(uploadsreport, "Store", Watched)
+    assert report(env, [PROJECT, "2027-01-01", "2027-01-31"])[0] == 0
+    assert opened == [True]
     assert hashlib.sha256(env.site.state_db.read_bytes()).hexdigest() == before
 
 
