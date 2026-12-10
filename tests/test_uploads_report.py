@@ -82,6 +82,7 @@ def test_the_words_come_on_stdin_through_sudo_and_mistakes_say_how_to_type_it(en
     err = capsys.readouterr()
     assert err.out == "" and "hyperwheel uploads report <dataset> <from> <to>" in err.err
     assert "There's no dataset 'Nobody' on this Pi." in err.err
+    assert f"For example: hyperwheel uploads report {PROJECT} 2026-12-01" in err.err  # this Pi's own dataset
 
 
 def test_it_changes_nothing(env, monkeypatch):
