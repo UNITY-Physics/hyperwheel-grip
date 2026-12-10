@@ -509,3 +509,10 @@ def test_the_name_used_as_the_id_is_not_logged(env, caplog):
     scan(env, n=1, patient_id="DONOTLOG^NAMF", patient_name="DONOTLOG^NAME")
     organiser(env).follow()
     assert "DONOTLOG" not in caplog.text
+
+
+def test_rewriting_the_patient_id_changes_no_other_byte():
+    from hyperwheel.organiser import with_patient_id
+    _, data = make_dicom(generate_uid(), generate_uid(), patient_id="")
+    assert with_patient_id(data, "") == data  # written back as read: only the ID's own bytes can change
+    assert pydicom.dcmread(io.BytesIO(with_patient_id(data, "R2-0042"))).PatientID == "R2-0042"
