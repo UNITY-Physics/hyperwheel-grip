@@ -465,6 +465,21 @@ def test_an_image_the_pi_cant_rewrite_is_sent_as_it_came_with_a_flag(env, monkey
     f = env.store.files(study.id, kind="dicom")[0]
     assert Path(f.path).read_bytes() == env.orthanc.instances[f.orthanc_instance_id][0]
 
+    # It clears as the blank-ID flag does: once the checks find it no longer applies. A late image doesn't do
+    # that (the first went blank), but the image staged again, filled in, does.
+    monkeypatch.undo()
+    scan(env, n=1, study_uid=uid, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    assert "PATIENT_ID_NOT_FILLED" in codes(env, env.store.study_by_uid(uid))
+    for g in env.store.files(study.id, kind="dicom"):  # both sent again by the scanner after upload
+        for state in ("sending", "confirmed", "deleted"):
+            env.store.move_file(g.id, state)
+        env.orthanc.receive(env.orthanc.instances[g.orthanc_instance_id][0])
+    env.orthanc.stable(uid)
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert pydicom.dcmread(f.path).PatientID == "R2-0042" and "PATIENT_ID_NOT_FILLED" not in codes(env, study)
+
 
 def test_a_patient_id_that_isnt_blank_is_never_changed(env):
     uid = scan(env, n=1, patient_id="R2-0042", patient_name="Someone^Else")
@@ -545,3 +560,29 @@ def test_a_name_that_cant_be_an_id_isnt_used(name):
     fields = {f: None for f in InstanceInfo.__dataclass_fields__}
     assert checks.id_from_name(InstanceInfo(**{**fields, "patient_id": "", "patient_name": name})) is None
     assert checks.id_from_name(InstanceInfo(**{**fields, "patient_id": "0", "patient_name": " R2-0042^"})) == "R2-0042"
+
+
+def test_with_both_the_typo_and_the_name_id_flag_only_the_typo_one_shows(env):
+    env.routing = Routing(projects={PROJECT: replace(env.routing.projects[PROJECT], patient_id_pattern=r"R2-\d{4}")})
+    typo = scan(env, n=1, patient_id="R2-0042", patient_name="R2-0043")
+    other = scan(env, n=1, patient_id="R2-0051", patient_name="R2-7777^Baby")  # far apart: the name-ID flag
+    organiser(env).follow()
+    assert codes(env, env.store.study_by_uid(typo)) == {"PATIENT_ID_NAME_TYPO"}
+    assert codes(env, env.store.study_by_uid(other)) == {"PATIENT_ID_NAME_DIFFER"}
+
+
+def test_a_qc_form_after_archiving_has_the_id_that_went_to_grip(env):
+    from hyperwheel import qc
+    filled, plain = (scan(env, n=1, patient_id="", patient_name="R2-0042"),
+                     scan(env, n=1, patient_id="0", patient_name="^ ^"))
+    organiser(env).follow()
+    out = {}
+    for uid in (filled, plain):
+        study = env.store.study_by_uid(uid)
+        f = env.store.files(study.id, kind="dicom")[0]
+        env.store.keep_for_qc(f.orthanc_instance_id, study.id, f.series_uid, env.clock() + 86400)
+        before = qc.patient_id(env.store, study, env.orthanc)
+        study = env.store.update_study(study.id, patient_id=None, patient_name=None)  # as when archived
+        out[uid] = (before, qc.patient_id(env.store, study, env.orthanc))
+    assert out[filled] == ("R2-0042", "R2-0042")
+    assert out[plain] == ("0", "0")  # not filled in, so as the scanner sent it

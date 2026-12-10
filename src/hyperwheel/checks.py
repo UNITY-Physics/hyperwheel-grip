@@ -27,7 +27,7 @@ from .state import Store, Study
 STUDY_CHECK_CODES = (
     "MIXED_LOGINS", "BLANK_PATIENT_ID", "PATIENT_ID_SPACES", "PATIENT_ID_PATTERN", "PATIENT_ID_NAME_DIFFER",
     "PHANTOM_UNDER_PARTICIPANT_ID", "PARTICIPANT_UNDER_PHANTOM_ID", "SAME_ID_SAME_DAY", "DEMOGRAPHICS_DIFFER",
-    "PATIENT_ID_FROM_NAME", "PATIENT_ID_NAME_TYPO",
+    "PATIENT_ID_FROM_NAME", "PATIENT_ID_NAME_TYPO", "PATIENT_ID_NOT_FILLED",
 )
 # Flags about missing raw data, which the Pi no longer raises: DICOM and raw data go to GRIP separately and
 # aren't coupled there, and timestamps between series and raw files don't always line up. Whatever raw data
@@ -90,8 +90,9 @@ def near_miss(a: str, b: str) -> bool:
 
 
 def study_issues(store: Store, study: Study, instances: list[InstanceInfo], site: SiteConfig,
-                 project: Project, filled: str | None = None) -> list[Issue]:
-    """The flags for a session. ``filled``: the Patient ID the Pi filled in from the name, if it did."""
+                 project: Project, filled: str | None = None, not_filled: bool = False) -> list[Issue]:
+    """The flags for a session. ``filled``: the Patient ID the Pi filled in from the name, if it did.
+    ``not_filled``: some of its images went with the ID blank all the same."""
     issues: list[Issue] = []
     first = instances[0]
     pid = filled or first.patient_id or ""
@@ -99,6 +100,10 @@ def study_issues(store: Store, study: Study, instances: list[InstanceInfo], site
 
     if filled:
         issues.append(Issue("PATIENT_ID_FROM_NAME", "The ID was blank, so the Pi used the name field: {id}."))
+    if filled and not_filled:
+        issues.append(Issue("PATIENT_ID_NOT_FILLED", "The ID was blank and the Pi couldn't fill it in from the "
+                            "name in every image. Those are sent with the ID blank. Please move them to the "
+                            "right subject in GRIP."))
     elif clean and near_miss(clean, first.patient_name or ""):
         issues.append(Issue("PATIENT_ID_NAME_TYPO", "The ID {id} and the name {name} nearly match. One may have "
                             "a typo: check which is right."))
@@ -118,7 +123,8 @@ def study_issues(store: Store, study: Study, instances: list[InstanceInfo], site
             issues.append(Issue("PATIENT_ID_PATTERN", "The ID doesn't look like this study's IDs. "
                                 "Check it for a typo and fix the subject in GRIP if needed."))
         in_name = {m.group(0) for m in pattern.finditer(first.patient_name or "")}
-        if in_name and clean not in in_name:
+        typo = any(i.code == "PATIENT_ID_NAME_TYPO" for i in issues)  # the same mistake: the typo flag says it
+        if in_name and clean not in in_name and not typo:
             issues.append(Issue("PATIENT_ID_NAME_DIFFER", "The name contains a different ID, which suggests a "
                                 "typo in one of them."))
 

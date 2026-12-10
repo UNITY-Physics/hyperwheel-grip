@@ -211,16 +211,21 @@ class Organiser:
         if filled and study.patient_id != filled:
             study = self.store.update_study(study.id, patient_id=filled)
             log.info("study %s: the Patient ID was blank, so the Patient Name is sent as the ID", uid)
+        staged = []
         for iid, info in instances:
             try:
-                self._stage(study, project, iid, info, filled)
+                staged.append(self._stage(study, project, iid, info, filled))
             except OrthancNotFound:
                 log.info("study %s: instance %s no longer in Orthanc, skipped", uid, iid)
+        # Images sent with the ID blank although it was filled in: still so until each is staged again, filled in.
+        not_filled = "not filled" in staged or (
+            "already" in staged and any(f.code == "PATIENT_ID_NOT_FILLED" for f in self.store.open_flags(study_id=study.id)))
 
         if study.state == "stable":
             study = self.store.move_study(study.id, "checking")
         if study.state in ("checking", "held"):
-            checks.apply(self.store, study, checks.study_issues(self.store, study, infos, self.site, project, filled),
+            checks.apply(self.store, study, checks.study_issues(self.store, study, infos, self.site, project, filled,
+                                                                 not_filled),
                          [c for c in checks.STUDY_CHECK_CODES if c != "MIXED_LOGINS"])
             self.store.clear_study_flags(study.id, ["MIXED_LOGINS"])
             if not any(f.level == "hold" for f in self.store.open_flags(study_id=study.id) if f.file_id is None):
@@ -246,22 +251,23 @@ class Organiser:
                               patient_birth_date=None, operators_name=None)
 
     def _stage(self, study: Study, project: Project, instance_id: str, info: InstanceInfo,
-               filled: str | None = None) -> None:
+               filled: str | None = None) -> str:
+        """Stages one image. Returns "already" (staged before), "staged" or "not filled" (sent with the ID blank
+        although it was filled in)."""
         existing = next(iter(f for f in self.store.files(study.id, kind="dicom") if f.sop_uid == info.sop_uid), None)
         if existing is not None and existing.state != "deleted":
-            return  # already staged (Orthanc keeps one copy per SOP Instance UID)
+            return "already"  # already staged (Orthanc keeps one copy per SOP Instance UID)
         if existing is not None and self.store.is_qc_copy(instance_id):
-            return  # on GRIP, and kept in Orthanc for visual QC: not sent again
+            return "already"  # on GRIP, and kept in Orthanc for visual QC: not sent again
         data = self.orthanc.instance_file(instance_id)
+        result = "staged"
         if filled and (info.patient_id or "").strip() in ("", "0"):
             try:
                 data = with_patient_id(data, filled)
             except Exception as e:  # sent as it came, with a flag: never held back for this
                 log.warning("study %s: the Patient ID couldn't be filled in in one image (%s). It is sent as it "
                             "came", study.study_uid, type(e).__name__)
-                self.store.raise_flag("PATIENT_ID_NOT_FILLED", "The ID was blank and the Pi couldn't fill it in "
-                                      "from the name in every image. Those are sent with the ID blank. Please "
-                                      "move them to the right subject in GRIP.", study_id=study.id)
+                result = "not filled"
         folder = self.site.staging_dir / project.name / study.study_uid / "DICOM"
         path = folder / f"{info.sop_uid}.dcm"
         _write_durably(path, data)
@@ -276,6 +282,7 @@ class Organiser:
             # The scanner sent an instance again after it was uploaded: upload it again.
             self.store.move_file(existing.id, "staged", **fields)
             self.store.update_descriptive(existing.id, **descriptive)
+        return result
 
     # ---- housekeeping --------------------------------------------------------------
 
