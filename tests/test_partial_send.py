@@ -110,7 +110,7 @@ def test_fetched_list_survives_upload_delete_and_the_patient_data_rule(env, scan
     env.advance(8 * 86400)
     Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).housekeeping()
     study = env.store.study_by_uid(uid)
-    assert study.state == "archived" and study.patient_id is None and study.patient_name is None
+    assert study.state == "archived" and study.patient_name is None  # the ID stays, for the uploads report
     kept = {f.name: f.size for f in env.store.files(kind="rrdf") if f.scanner_folder == FOLDER}
     assert kept == {n: 300_000 for n in RAW_FIRST}
 

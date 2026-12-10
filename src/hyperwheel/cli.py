@@ -35,6 +35,7 @@ DATA_MANAGER = (
     ("qc reviewers add", "Add a reviewer, with an optional email (asks your password)"),
     ("qc reviewers remove", "Remove a reviewer (asks your password)"),
     ("qc report", "Every QC form sent for a dataset, as a CSV (asks your password)"),
+    ("uploads report", "Each file of a dataset's sessions between two dates, and whether it's on GRIP"),
     ("update status", "Which version is running, and is an update waiting"),
 )
 # Shown only until the Pi is set up (the sudo rule allows it only until then, without a password).
@@ -48,7 +49,7 @@ ADMIN = (
 )
 
 # run, dashboard, viewer, qc-page, firewall and connect-watch are the services, and first-boot runs once on a newly flashed Pi
-COMMANDS = {"help", "status", "doctor", "datasets", "keys", "scanner", "grip", "qc", "update", "setup", "run", "dashboard", "first-boot",
+COMMANDS = {"help", "status", "doctor", "datasets", "keys", "scanner", "grip", "qc", "uploads", "update", "setup", "run", "dashboard", "first-boot",
             "connect-watch", "viewer", "qc-page", "firewall"}
 DATASETS_ACTIONS = {"list", "add", "change", "remove"}
 # The commands of releases before 0.1.16, which sites may have in their notes.
@@ -124,6 +125,8 @@ def problem(argv: Sequence[str]) -> str | None:
         return f"There's no command 'hyperwheel qc {argv[1]}'."
     if command == "qc" and not rest:
         return "'hyperwheel qc' needs one more word: setup, reviewers or report."
+    if command == "uploads" and rest != ["report"]:
+        return "Type it as: hyperwheel uploads report <dataset> <from> <to>"
     if command == "update" and rest and rest[0] not in UPDATE_ACTIONS:
         return f"There's no command 'hyperwheel update {argv[1]}'."
     if command == "update" and not rest:
@@ -136,7 +139,7 @@ def needs_root(argv: Sequence[str]) -> bool:
     (started by systemd under their own account), and ``update status`` reads only public files."""
     if not argv or "-h" in argv or "--help" in argv:
         return False
-    if argv[0] in ("status", "doctor", "datasets", "scanner", "grip", "qc", "setup", "first-boot", "connect-watch"):
+    if argv[0] in ("status", "doctor", "datasets", "scanner", "grip", "qc", "uploads", "setup", "first-boot", "connect-watch"):
         return True
     return argv[0] == "update" and argv[1:2] != ["status"]
 
@@ -148,6 +151,10 @@ def run_as_root(argv: Sequence[str], *, admin: Callable[[], bool] = is_admin,
                 say: Callable[[str], None] = print) -> int:
     """Run ``hyperwheel <argv>`` again through sudo. Only returns if it can't (or isn't allowed to)."""
     words = " ".join(argv)
+    given = None
+    if list(argv[:2]) == ["uploads", "report"] and len(argv) > 2:
+        # The sudo rule allows exactly "uploads report" (no wildcards), so its dataset and dates go on stdin.
+        argv, given = list(argv[:2]), " ".join(argv[2:]) + "\n"
     if not (exists(COMMAND) and exists(SUDO)):
         say(f"'hyperwheel {words}' needs administrator rights. Run it as root.")
         return 2
@@ -160,5 +167,7 @@ def run_as_root(argv: Sequence[str], *, admin: Callable[[], bool] = is_admin,
             return 2
     sys.stdout.flush()
     sys.stderr.flush()
+    if given is not None:
+        return run([SUDO, "-p", "Your password (%p): ", COMMAND, *argv], input=given, text=True).returncode
     execv(SUDO, [SUDO, "-p", "Your password (%p): ", COMMAND, *argv])
     return 2  # only reached when execv is replaced in tests

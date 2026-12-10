@@ -808,7 +808,8 @@ class Datasets:
                                      patient_sex=None, patient_birth_date=None)
                 for study in store.studies(states=("archived", "purged", "unrouted")):
                     if study.project == project.name:  # sent again, it goes wherever its login goes then
-                        store.update_study(study.id, project=None)
+                        # Its Patient ID, kept for "hyperwheel uploads report", goes with its dataset.
+                        store.update_study(study.id, project=None, patient_id=None)
                 store.forget_project(project.name)
             except Exception as e:  # noqa: BLE001 - say exactly what was and wasn't done
                 raise Stop(f"Removing {label} stopped part-way ({type(e).__name__}). The dataset is still on this "

@@ -70,6 +70,9 @@ def _main(argv: list[str]) -> int:
     qc = sub.add_parser("qc", help="visual QC: setup, reviewers (list, add, remove) and report (as root)")
     qc.add_argument("action", choices=["setup", "reviewers", "report"])
     qc.add_argument("more", nargs="*")
+    uploads = sub.add_parser("uploads", help="a dataset's sessions and what of them is on GRIP, as a CSV (as root)")
+    uploads.add_argument("action", choices=["report"])
+    uploads.add_argument("more", nargs="*")
     grip = sub.add_parser("grip", help="show or change GRIP's address on this Pi (as root)")
     grip.add_argument("action", choices=["address"])
     sub.add_parser("update", help="updates: check, now, hold, release-hold, status, channel (as root)")
@@ -107,6 +110,9 @@ def _main(argv: list[str]) -> int:
     if args.command == "qc":
         from . import qccmd
         return qccmd.main(site, [args.action, *args.more], routing_path=args.routing)
+    if args.command == "uploads":
+        from . import uploadsreport
+        return uploadsreport.main(site, routing, args.more)
     if args.command == "grip":
         from . import gripcmd
         return gripcmd.main(site, [args.action], site_path=args.site, routing_path=args.routing)

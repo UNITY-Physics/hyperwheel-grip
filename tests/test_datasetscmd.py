@@ -1007,3 +1007,11 @@ def test_no_answer_goes_into_readline_history_or_a_file(tmp_path):
     os.close(fd)
     line = next(x for x in out.decode().splitlines() if x.startswith("RESULT"))
     assert line == "RESULT ['not-a-real-password', 'no'] 0 []"
+
+
+def test_remove_drops_the_patient_ids_its_archived_sessions_kept_for_the_uploads_report(pi, env):
+    old = env.store.add_study("1.2.70", state="archived", project=PROJECT, patient_id="R2-0042")
+    other = env.store.add_study("1.2.71", state="archived", project="Other", patient_id="R2-0043")
+    assert pi.run("remove", Scripted(answers=["1", PROJECT]), active=True) == 0
+    assert env.store.study(old.id).patient_id is None and env.store.study(old.id).project is None
+    assert env.store.study(other.id).patient_id == "R2-0043"  # another dataset's are kept

@@ -431,7 +431,7 @@ class Writer:
     def _session_json(self, b: BackupDataset, study: Study, folder: Path) -> bool:
         """The session's details, locked like the files: the only place the Patient ID is on the drive."""
         if study.patient_id is None and (folder / "session.json.age").exists():
-            return True  # archived on the Pi (its Patient ID cleared): the drive's copy keeps it
+            return True  # archived on the Pi before 0.1.37 or its dataset removed (no ID): the drive's copy keeps it
         files = [f for f in self.store.files(study.id) if f.backed_up_at is not None and file_path(f)]
         series: dict[str, dict] = {}
         for f in files:

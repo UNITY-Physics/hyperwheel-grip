@@ -25,6 +25,7 @@ What you can do on this Pi:
   hyperwheel qc reviewers add      Add a reviewer, with an optional email (asks your password)
   hyperwheel qc reviewers remove   Remove a reviewer (asks your password)
   hyperwheel qc report             Every QC form sent for a dataset, as a CSV (asks your password)
+  hyperwheel uploads report        Each file of a dataset's sessions between two dates, and whether it's on GRIP
   hyperwheel update status         Which version is running, and is an update waiting
 
 Type them just as shown. Hyperwheel asks for your password when it needs it."""
@@ -171,3 +172,17 @@ def test_setup_needs_root_and_on_a_set_up_pi_is_not_in_the_help(tmp_path):
     assert "hyperwheel setup" not in cli.help_text(admin=False)
     (tmp_path / "setup-done").write_text("")
     assert not cli.setup_pending(str(tmp_path))
+
+
+def test_the_uploads_report_goes_through_sudo_with_its_exact_words_and_the_rest_on_stdin():
+    """The sudo rule allows "uploads report" with no other words, so the dataset and dates go on stdin."""
+    sudo = Sudo(allowed=True)
+    runs = []
+    sudo.run = lambda cmd, **kw: (runs.append((cmd, kw)), subprocess.CompletedProcess(cmd, 0, b"", b""))[1]
+    assert sudo.go(["uploads", "report", "Sandbox", "2026-12-01", "2026-12-09"]) == 0
+    assert runs[0][0] == ["/usr/bin/sudo", "-n", "-l", "/usr/local/bin/hyperwheel", "uploads", "report"]
+    assert runs[1][0] == ["/usr/bin/sudo", "-p", "Your password (%p): ", "/usr/local/bin/hyperwheel", "uploads",
+                          "report"]
+    assert runs[1][1]["input"] == "Sandbox 2026-12-01 2026-12-09\n" and sudo.execd == []
+    assert "/usr/local/bin/hyperwheel uploads report\n" in SUDO_RULE.replace(",", "\n")  # password-free, read-only
+    assert "uploads report" in SUDO_RULE.split("Cmnd_Alias HYPERWHEEL_KEYS")[0]
