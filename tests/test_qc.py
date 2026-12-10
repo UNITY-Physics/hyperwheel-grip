@@ -574,6 +574,24 @@ def test_the_password_alone_opens_its_dataset_and_nothing_else_on_the_pi(served)
     assert r.status == 200 and r.getheader("Content-Type") == "image/png" and r.getheader("Cache-Control") == "no-store"
 
 
+def test_the_forms_example_pictures_come_from_the_pi_itself(served):
+    port, _, _ = served
+    source = "https://raw.githubusercontent.com/Nialljb/fw-QC/"
+    assert qcpage._local(source + "main/motion.png") == "/qc/examples/motion.png"
+    assert qcpage._local(source + "48d8a633c7dc55e52421794a04c76202143cc586/FOV.jpg") == "/qc/examples/FOV.jpg"
+    for elsewhere in ("https://example.org/motion.png", source + "main/not-shipped.png"):
+        assert qcpage._local(elsewhere) == elsewhere  # still a link to open in a new tab
+    assert call(port, "GET", "/qc/examples/motion.png")[0].status == 303  # signed in only
+    r, _ = sign_in(port, PW)
+    cookie = {"Cookie": r.getheader("Set-Cookie").split(";")[0]}
+    r, body = call(port, "GET", "/qc/examples/motion.png", headers=cookie)
+    assert r.status == 200 and r.getheader("Content-Type") == "image/png"
+    assert body == (qcpage.EXAMPLES / "motion.png").read_bytes()
+    assert call(port, "GET", "/qc/examples/FOV.jpg", headers=cookie)[0].getheader("Content-Type") == "image/jpeg"
+    for name in ("README.md", "..%2Fqcpage.py", "../qcpage.py", ""):
+        assert call(port, "GET", "/qc/examples/" + name, headers=cookie)[0].status == 404
+
+
 def test_the_page_knows_each_sign_in_apart_without_seeing_its_cookie(served):
     port, _, _ = served
     pages = []

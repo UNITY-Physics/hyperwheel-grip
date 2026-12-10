@@ -45,6 +45,10 @@ log = logging.getLogger("hyperwheel.qc")
 
 PORT = 8444
 ROOT = "/qc"
+# The form's example pictures, shipped with the release so they load without internet (see qc_examples/README.md).
+EXAMPLES = Path(__file__).parent / "qc_examples"
+EXAMPLE_FILES = {f.name: f for f in EXAMPLES.iterdir() if f.suffix in (".png", ".jpg")} if EXAMPLES.is_dir() else {}
+EXAMPLE_SOURCE = "https://raw.githubusercontent.com/Nialljb/fw-QC/"
 COOKIE = "hyperwheel_qc"
 MAX_SUBMIT = 256 * 1024
 _ORTHANC_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{8}){4}")
@@ -354,6 +358,12 @@ class QcPage:
             if path == ROOT + "/app.js" and h.command == "GET":
                 h._drain()
                 return h._send(200, APP_JS.encode(), "text/javascript; charset=utf-8")
+            if path.startswith(ROOT + "/examples/") and h.command == "GET":
+                h._drain()
+                found = EXAMPLE_FILES.get(path.removeprefix(ROOT + "/examples/"))
+                if found is None:
+                    return _json(h, 404, {"message": "Not found."})
+                return h._send(200, found.read_bytes(), "image/png" if found.suffix == ".png" else "image/jpeg")
             if path == ROOT + "/api/sessions" and h.command == "GET":
                 h._drain()
                 return _json(h, 200, {"dataset": self.label(dataset), "sessions": self.sessions_of(dataset)})
@@ -533,6 +543,12 @@ def _window(tags: dict) -> dict:
     return {"center": 2 ** (bits - 1), "width": 2 ** bits}
 
 
+def _local(url: str) -> str:
+    """A picture of the form's that the release ships: from the Pi itself (the page shows it over the viewer)."""
+    name = url.rsplit("/", 1)[-1]
+    return f"{ROOT}/examples/{name}" if url.startswith(EXAMPLE_SOURCE) and name in EXAMPLE_FILES else url
+
+
 def _public(c: dict) -> dict:
     """What the page needs of a question. Instruction links only when they're https."""
     out = {k: c[k] for k in ("key", "label", "type") if k in c}
@@ -546,7 +562,7 @@ def _public(c: dict) -> dict:
             one["directive"] = v["directive"]
         instruction = v.get("instruction")
         if isinstance(instruction, dict):
-            links = [u for u in instruction.get("images") or [] if isinstance(u, str) and u.startswith("https://")]
+            links = [_local(u) for u in instruction.get("images") or [] if isinstance(u, str) and u.startswith("https://")]
             if links:
                 one["links"] = {"label": str(instruction.get("label") or "Example"), "urls": links}
         values.append(one)
@@ -650,7 +666,9 @@ APP_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QC: {dataset}</title>
 <style>
-  :root { --bg:#f5f5f7; --card:#fff; --text:#1d1d1f; --sub:#6e6e73; --line:#e5e5ea; --blue:#0071e3;
+  /* --strip: the height of the controls under each image, and of the form's bar with Send beside them. Two 44px
+     slider rows with room between, lifted clear of the screen's bottom edge (on an iPad that edge is Safari's). */
+  :root { --strip:124px; --edge:20px; --bg:#f5f5f7; --card:#fff; --text:#1d1d1f; --sub:#6e6e73; --line:#e5e5ea; --blue:#0071e3;
           --ok:#248a3d; --bad:#c9341f; --chip:#f2f2f4; }
   * { box-sizing:border-box; }
   html, body { height:100%; margin:0; }
@@ -714,10 +732,10 @@ APP_PAGE = """<!doctype html>
   .pill:disabled { opacity:.4; cursor:default; }
   .linknote { color:#a1a1a6; font-size:12px; }
   .gap { width:10px; }
-  .views { display:grid; grid-template-columns:minmax(0,1fr); gap:2px; min-height:0; }
+  .views { display:grid; grid-template-columns:minmax(0,1fr); gap:2px; min-height:0; position:relative; }
   .views.two { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
   /* The controls under each image keep one height (slice slider, or the two level sliders), so side by side lines up. */
-  .view { display:grid; grid-template-rows:minmax(0,1fr) 52px; min-height:0; min-width:0; }
+  .view { display:grid; grid-template-rows:minmax(0,1fr) var(--strip); min-height:0; min-width:0; }
   .screen { position:relative; overflow:hidden; touch-action:none; user-select:none; -webkit-user-select:none;
             outline:none; min-height:0; }
   .views.two .view.active .screen { box-shadow:inset 0 0 0 2px var(--blue); }
@@ -726,12 +744,25 @@ APP_PAGE = """<!doctype html>
   .ov { position:absolute; color:#d2d2d7; font-size:12px; font-variant-numeric:tabular-nums;
         text-shadow:0 1px 2px #000; pointer-events:none; }
   .ov.tl { top:4px; left:16px; } .ov.bl { bottom:6px; left:16px; } .ov.br { bottom:6px; right:16px; }
-  .slider { padding:0 16px; display:flex; align-items:center; }
-  .slider input { width:100%; accent-color:#f5f5f7; }
+  .slider { padding:0 16px var(--edge); display:flex; align-items:center; }
+  /* Sliders a finger can hold: a 44px tall touch area and a 28px handle. */
+  .view input[type=range] { -webkit-appearance:none; appearance:none; width:100%; height:44px; margin:0;
+                            background:transparent; }
+  .view input[type=range]::-webkit-slider-runnable-track { height:4px; border-radius:2px; background:rgba(255,255,255,.35); }
+  .view input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:28px; height:28px; margin-top:-12px;
+                                                 border-radius:50%; background:#f5f5f7; box-shadow:0 1px 4px rgba(0,0,0,.6); }
+  .view input[type=range]::-moz-range-track { height:4px; border-radius:2px; background:rgba(255,255,255,.35); }
+  .view input[type=range]::-moz-range-thumb { width:28px; height:28px; border:0; border-radius:50%; background:#f5f5f7; }
   /* Brightness and contrast, under the selected image while the Contrast tool is on (in the slice slider's place). */
   .levels { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; align-content:center;
-            gap:4px 10px; padding:0 16px; color:#d2d2d7; font-size:12px; }
-  .levels input { width:100%; accent-color:#f5f5f7; margin:0; }
+            gap:16px 12px; padding:0 16px var(--edge); color:#d2d2d7; font-size:13px; }
+  /* An example picture from the form, over the viewer's top left corner (away from the form), under the series name. */
+  .example { position:absolute; top:28px; left:8px; z-index:2; max-width:min(45%, 380px); max-height:calc(100% - 36px);
+             display:flex; flex-direction:column; background:#1c1c1e; border:1px solid #48484a; border-radius:12px;
+             box-shadow:0 4px 16px rgba(0,0,0,.6); overflow:hidden; }
+  .example img { display:block; max-width:100%; min-height:0; object-fit:contain; }
+  .example .close { align-self:flex-end; width:44px; height:44px; border:0; background:none; color:#f5f5f7;
+                    font-size:18px; cursor:pointer; }
   .nothing { color:#d2d2d7; display:grid; place-items:center; padding:20px; text-align:center; }
 
   /* The form: its own scroll, with Send always in reach. */
@@ -773,7 +804,8 @@ APP_PAGE = """<!doctype html>
   .chips button.on { background:#e8f1fc; border-color:var(--blue); color:var(--blue); font-weight:600; }
   .missing { box-shadow:0 0 0 2px #e0443e; padding:8px; margin-left:-8px; margin-right:-8px; }
   .missing .ask { color:var(--bad); font-size:12px; margin-top:6px; }
-  .foot { border-top:1px solid var(--line); padding:12px 20px; display:flex; align-items:center; gap:12px; background:#fff; }
+  .foot { border-top:1px solid var(--line); padding:12px 20px calc(12px + var(--edge)); min-height:var(--strip);
+          display:flex; align-items:center; gap:12px; background:#fff; }
   .prog { flex:1; font-size:12px; color:var(--sub); }
   .prog.bad { color:var(--bad); font-weight:600; }
   .bar { height:4px; background:var(--line); border-radius:2px; margin-top:5px; overflow:hidden; }
@@ -796,7 +828,13 @@ APP_PAGE = """<!doctype html>
     .series .name b { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
     .tools { padding:8px; }
     .form { border-left:0; border-top:1px solid var(--line); }
+    /* Here the viewer isn't at the screen's bottom, so its controls need no lift. */
+    .view { grid-template-rows:minmax(0,1fr) calc(var(--strip) - var(--edge)); }
+    .slider, .levels { padding-bottom:0; }
+    .foot { min-height:0; }
   }
+  /* A phone: the example may cover more of the viewer. It stays inside the viewer, so never over Send. */
+  @media (max-width: 600px) { .example { max-width:calc(100% - 16px); } }
 </style>
 </head>
 <body data-signin="{signin}">
@@ -1130,11 +1168,30 @@ const nameIn = seq => new RegExp('\\b' + seq[0].replace(/w$/i, '') + 'w?\\s+' + 
 const seriesFor = (seq, series) => series.map((s, i) => [s, i]).filter(([s]) =>
   new RegExp('\\b' + seq[0].replace(/w$/i, '') + 'w?\\b', 'i').test(s.label) && new RegExp('\\b' + seq[1] + '\\b', 'i').test(s.label)).map(([, i]) => i);
 
+// An example picture the Pi has: a small panel over the viewer's corner, away from the form, so the reviewer can
+// compare. The same link again, or its ✕, closes it. Another link replaces it. Others open in a new tab, as before.
+let exampleHost = null, examplePanel = null;
+function closeExample() { if (examplePanel) examplePanel.remove(); examplePanel = null; }
+function showExample(url, alt) {
+  const same = examplePanel && examplePanel.dataset.url === url;
+  closeExample();
+  if (same || !exampleHost) return;
+  examplePanel = $('div', {class: 'example', 'data-url': url},
+    $('button', {type: 'button', class: 'close', 'aria-label': 'Close the example', onclick: closeExample}, '✕'),
+    $('img', {src: url, alt: 'Example: ' + alt}));
+  exampleHost.append(examplePanel);
+}
+function exampleLink(url, label, alt) {
+  if (!url.startsWith('/qc/examples/') || !exampleHost)
+    return $('a', {href: url, target: '_blank', rel: 'noopener noreferrer'}, label + ' ↗');
+  return $('a', {href: url, onclick: e => { e.preventDefault(); showExample(url, alt); }}, label);
+}
+
 function hints(c) {
   const withHint = (c.values || []).filter(v => v.directive || v.links);
   if (!withHint.length) return null;
   const line = v => [v.directive ? v.directive + ' ' : '',
-    v.links ? v.links.urls.map(u => [$('a', {href: u, target: '_blank', rel: 'noopener noreferrer'}, v.links.label + ' ↗'), ' ']) : []];
+    v.links ? v.links.urls.map(u => [exampleLink(u, v.links.label, v.label), ' ']) : []];
   if (withHint.length === 1 && c.type === 'radio') return $('div', {class: 'hint'}, line(withHint[0]));
   return $('div', {class: 'hint'}, $('details', {}, $('summary', {}, 'What these mean'),
     withHint.map(v => $('div', {}, $('b', {}, v.label + ': '), line(v)))));
@@ -1457,6 +1514,7 @@ async function openSession(id, restore) {
     const v = makeView(); views.push(v); box.append(v.el); box.classList.add('two'); compare.classList.add('on');
     link.on = true; link.offset = 0; linkState();
   };
+  closeExample(); exampleHost = session.series.length ? box : null;
   const show = i => (active || views[0]).pick(i);
   const sideBySide = (first, repeat) => { two(); views[0].pick(first); views[1].pick(repeat); };
   current = buildForm(session, views, {show, compare: sideBySide}, null, restore && restore.answers);

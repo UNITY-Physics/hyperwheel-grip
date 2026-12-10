@@ -27,9 +27,15 @@ from .config import Routing, SiteConfig
 from .state import DONE_FILE_STATES, File, Store
 
 HEADER = ["Subject Label", "Session Label", "Session Timestamp", "Type", "Series Number", "Name", "On GRIP"]
-USAGE = ("Type it as: hyperwheel uploads report <dataset> <from> <to>\n"
-         "For example: hyperwheel uploads report Sandbox 2026-12-01 2026-12-09\n"
-         "The dates are this site's, both included. To see the datasets, type: hyperwheel datasets list")
+def example(routing: Routing) -> str:
+    """One of this Pi's own datasets and two dates."""
+    return min((p.name for p in routing.projects.values()), default="<dataset>") + " 2026-12-01 2026-12-09"
+
+
+def usage(routing: Routing) -> str:
+    return ("Type it as: hyperwheel uploads report <dataset> <from> <to>\n"
+            f"For example: hyperwheel uploads report {example(routing)}\n"
+            "The dates are this site's, both included. To see the datasets, type: hyperwheel datasets list")
 
 
 def table(store: Store, project: str, start: date, end: date, tz: ZoneInfo | None) -> str:
@@ -71,16 +77,16 @@ def main(site: SiteConfig, routing: Routing, words: list[str], *, stdin=None, ou
     stdin, out = stdin or sys.stdin, out or sys.stdout
     if not words:  # the data manager's way in through sudo: the words come as one line (see the module notes)
         if stdin.isatty():
-            print("Dataset and two dates, e.g. Sandbox 2026-12-01 2026-12-09: ", end="", file=sys.stderr, flush=True)
+            print(f"Dataset and two dates, e.g. {example(routing)}: ", end="", file=sys.stderr, flush=True)
         words = stdin.readline().split()
     if len(words) != 3:
-        print(USAGE, file=sys.stderr)
+        print(usage(routing), file=sys.stderr)
         return 2
     wanted, *dates = words
     try:
         start, end = (date.fromisoformat(d) for d in dates if re.fullmatch(r"\d{4}-\d\d-\d\d", d))
     except ValueError:
-        print(f"The dates must look like 2026-12-01.\n{USAGE}", file=sys.stderr)
+        print(f"The dates must look like 2026-12-01.\n{usage(routing)}", file=sys.stderr)
         return 2
     if start > end:
         print("The first date must not be after the second.", file=sys.stderr)
