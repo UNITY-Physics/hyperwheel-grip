@@ -578,7 +578,7 @@ def test_an_archived_session_isnt_listed_again_without_more_dicom(env, scanner):
     env.advance(8 * 86400)
     Organiser(env.store, env.site, env.routing, env.orthanc, clock=env.clock).housekeeping()
     study = env.store.study(study.id)
-    assert study.state == "archived" and study.patient_id is None and study.patient_name is None
+    assert study.state == "archived" and study.patient_name is None  # the ID stays, for the uploads report
     env.store.set_cursor(HEARTBEAT, int(env.clock()))
     snap = snapshot(env.store, env.site, env.routing, now=env.clock(), free_bytes=lambda p: 50 * 1024 ** 3)
     assert snap["studies"] == [] and snap["safe_to_switch_off"]
