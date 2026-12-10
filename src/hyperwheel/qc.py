@@ -44,7 +44,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import qccsv
+from . import checks, qccsv
+from .dicominfo import instance_info
 from .installer import write_durably
 from .ids import is_uid
 from .orthanc import Orthanc, OrthancError
@@ -536,11 +537,14 @@ def _file_one(store: Store, path: Path, *, staging: Path, settings: dict[str, Qc
 
 
 def patient_id(store: Store, study: Study, orthanc: Orthanc) -> str | None:
-    """As the scanner sent it. A week after upload the Pi's own record has none: then from the kept images."""
+    """As it went to GRIP. A week after upload the Pi's own record has none: then from the kept images, which are
+    as the scanner sent them, so filled in from the name as the upload was (its flag stays with the session)."""
     if study.patient_id is not None:
         return study.patient_id
     for row in store.qc_copies(study.id)[:1]:
-        return orthanc.instance_tags(row["orthanc_instance_id"]).get("PatientID")
+        tags = orthanc.instance_tags(row["orthanc_instance_id"])
+        filled = any(f.code == "PATIENT_ID_FROM_NAME" for f in store.open_flags(study_id=study.id))
+        return (checks.id_from_name(instance_info(tags)) if filled else None) or tags.get("PatientID")
     return None
 
 

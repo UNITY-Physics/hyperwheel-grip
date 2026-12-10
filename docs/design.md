@@ -53,7 +53,8 @@ separate read-only service (`hyperwheel dashboard`):
   not Lua callbacks. A new instance records the study (or reopens it). When
   Orthanc reports the study stable, it is routed by its login: no routing
   entry means it is deleted from Orthanc and never uploaded; a routed study's
-  DICOM is copied into the staging area unchanged and hashed, the checks run,
+  DICOM is copied into the staging area unchanged (but for a blank Patient ID,
+  below) and hashed, the checks run,
   and the study is ready to upload. A routed study still receiving after an
   hour with no word from Orthanc (its stable timer is lost if Orthanc
   restarts) is handled as stable then. An unrouted one is left for Orthanc.
@@ -219,9 +220,18 @@ Only unsafe problems hold anything back, and only what is unsafe is held:
   not deleted);
 - an invalid UID: that image stays in Orthanc and is not uploaded.
 
+One thing is changed: when a session's Patient ID is blank or 0, the staged
+copy gets the Patient Name (trimmed, ^ at its ends removed) as its Patient ID.
+Nothing else in the file changes and every UID stays, so the RRDF still
+matches. It's flagged, and it's skipped (the session goes as it came, with the
+blank-ID flag) when the name can't be a Patient ID or images of the session
+already went with the blank ID.
+
 Everything else is flagged only, and the data goes to GRIP unchanged: a
-blank, padded or unexpected Patient ID (`patient_id_pattern` per project in
-the routing file), a Patient ID that differs from an ID in the patient name,
+blank (with no usable name), padded or unexpected Patient ID
+(`patient_id_pattern` per project in the routing file), a Patient ID one or
+two characters from the name, a Patient ID that differs from an ID in the
+patient name,
 a phantom not under the site's phantom ID or a participant under it, the
 same ID twice in one day, and a different sex or birth date for the same
 ID. Missing raw data is never flagged. The phantom check uses the site's

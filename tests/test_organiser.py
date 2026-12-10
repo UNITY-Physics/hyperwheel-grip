@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import io
 from dataclasses import replace
 from pathlib import Path
 
 from conftest import PATIENT_ID, PROJECT, make_dicom
 from pydicom.uid import generate_uid
 
+import pydicom
+import pytest
+
+from hyperwheel import checks, dashboard
 from hyperwheel.config import Project, Routing
 from hyperwheel.organiser import CURSOR, Organiser
 
@@ -129,7 +134,7 @@ def test_patient_id_problems_are_flagged_but_sent_unchanged(env):
     assert study.state == "ready" and study.patient_id == " R2-0042"
     assert codes(env, study) == {"PATIENT_ID_SPACES"}
 
-    blank = scan(env, n=1, patient_id="")
+    blank = scan(env, n=1, patient_id="", patient_name="^ ^")  # no name to fill it in from
     organiser(env).follow()
     assert codes(env, env.store.study_by_uid(blank)) == {"BLANK_PATIENT_ID"}
     assert env.store.study_by_uid(blank).state == "ready"
@@ -139,7 +144,7 @@ def test_patient_id_problems_are_flagged_but_sent_unchanged(env):
 
 def test_patient_id_0_is_flagged_as_blank_and_says_what_the_scanner_sent(env):
     """Swoop software 9.0.1 sends 0 when the field is left empty."""
-    uid = scan(env, n=1, patient_id="0")
+    uid = scan(env, n=1, patient_id="0", patient_name="")
     organiser(env).follow()
     study = env.store.study_by_uid(uid)
     assert study.state == "ready" and study.patient_id == "0"  # flagged, not held, sent unchanged
@@ -404,3 +409,223 @@ def test_orthanc_finds_a_study_by_its_uid():
     session = Session()
     assert OrthancClient("http://127.0.0.1:8042", session=session).find_studies("1.2.3") == ["abc"]
     assert session.sent == ("http://127.0.0.1:8042/tools/lookup", "1.2.3")
+
+
+def staged(env, study):
+    return [pydicom.dcmread(f.path) for f in env.store.files(study.id, kind="dicom")]
+
+
+def monitor_flags(env, study):
+    s = dashboard.snapshot(env.store, env.site, env.routing, now=env.clock(), free_bytes=lambda p: 50 * 1024 ** 3)
+    return next(c for c in s["studies"] if c["id"] == study.id)["flags"]
+
+
+@pytest.mark.parametrize("blank", ["", "0", " 0 "])
+def test_a_blank_patient_id_is_filled_in_from_the_name_and_nothing_else_changes(env, blank):
+    uid = scan(env, n=2, patient_id=blank, patient_name=" ^R2-0042^Baby^ ")
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert study.state == "ready" and study.patient_id == "R2-0042^Baby"
+    for f in env.store.files(study.id, kind="dicom"):
+        new = pydicom.dcmread(f.path)
+        old = pydicom.dcmread(io.BytesIO(env.orthanc.instances[f.orthanc_instance_id][0]))
+        assert new.PatientID == "R2-0042^Baby"
+        assert new.file_meta == old.file_meta
+        assert [e for e in new if e.keyword != "PatientID"] == [e for e in old if e.keyword != "PatientID"]
+        assert hashlib.sha256(Path(f.path).read_bytes()).hexdigest() == f.sha256
+    assert codes(env, study) == {"PATIENT_ID_FROM_NAME"}
+    assert [f["text"] for f in monitor_flags(env, study)] == [
+        "The ID was blank, so the Pi used the name field: R2-0042^Baby."]
+    assert all("R2-0042" not in f.detail for f in env.store.open_flags(study_id=study.id))  # kept in no flag
+
+
+def test_the_id_format_check_runs_on_the_filled_in_id(env):
+    env.routing = Routing(projects={PROJECT: replace(env.routing.projects[PROJECT], patient_id_pattern=r"R2-\d{4}")})
+    good, bad = scan(env, n=1, patient_id="", patient_name="R2-0042"), scan(env, n=1, patient_id="", patient_name="Baby")
+    organiser(env).follow()
+    assert codes(env, env.store.study_by_uid(good)) == {"PATIENT_ID_FROM_NAME"}
+    assert codes(env, env.store.study_by_uid(bad)) == {"PATIENT_ID_FROM_NAME", "PATIENT_ID_PATTERN"}
+
+
+def test_a_late_image_of_a_filled_in_session_is_filled_in_too(env):
+    uid = scan(env, n=1, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    scan(env, n=1, study_uid=uid, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert [d.PatientID for d in staged(env, study)] == ["R2-0042", "R2-0042"]
+
+
+def test_an_image_the_pi_cant_rewrite_is_sent_as_it_came_with_a_flag(env, monkeypatch):
+    monkeypatch.setattr("hyperwheel.organiser.with_patient_id", lambda data, pid: 1 / 0)
+    uid = scan(env, n=1, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert study.state == "ready" and "PATIENT_ID_NOT_FILLED" in codes(env, study)
+    f = env.store.files(study.id, kind="dicom")[0]
+    assert Path(f.path).read_bytes() == env.orthanc.instances[f.orthanc_instance_id][0]
+
+    # It clears as the blank-ID flag does: once the checks find it no longer applies. A late image doesn't do
+    # that (the first went blank), but the image staged again, filled in, does.
+    monkeypatch.undo()
+    scan(env, n=1, study_uid=uid, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    assert "PATIENT_ID_NOT_FILLED" in codes(env, env.store.study_by_uid(uid))
+    for g in env.store.files(study.id, kind="dicom"):  # both sent again by the scanner after upload
+        for state in ("sending", "confirmed", "deleted"):
+            env.store.move_file(g.id, state)
+        env.orthanc.receive(env.orthanc.instances[g.orthanc_instance_id][0])
+    env.orthanc.stable(uid)
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert pydicom.dcmread(f.path).PatientID == "R2-0042" and "PATIENT_ID_NOT_FILLED" not in codes(env, study)
+
+
+def test_a_patient_id_that_isnt_blank_is_never_changed(env):
+    uid = scan(env, n=1, patient_id="R2-0042", patient_name="Someone^Else")
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    f = env.store.files(study.id, kind="dicom")[0]
+    assert Path(f.path).read_bytes() == env.orthanc.instances[f.orthanc_instance_id][0]
+    assert "PATIENT_ID_FROM_NAME" not in codes(env, study)
+
+
+def test_an_id_and_a_name_that_nearly_match_are_flagged_and_sent_unchanged(env):
+    near = scan(env, n=1, patient_id="R2-0042", patient_name="^r2-0024^")  # two characters swapped, other case
+    far = scan(env, n=1, patient_id="R2-0051", patient_name="R2-9999")
+    same = scan(env, n=1, patient_id="R2-0063", patient_name="R2-0063")
+    organiser(env).follow()
+    study = env.store.study_by_uid(near)
+    assert study.state == "ready" and codes(env, study) == {"PATIENT_ID_NAME_TYPO"}
+    f = env.store.files(study.id, kind="dicom")[0]
+    assert Path(f.path).read_bytes() == env.orthanc.instances[f.orthanc_instance_id][0]
+    assert [x["text"] for x in monitor_flags(env, study)] == [
+        "The ID R2-0042 and the name ^r2-0024^ nearly match. One may have a typo: check which is right."]
+    assert not codes(env, env.store.study_by_uid(far)) and not codes(env, env.store.study_by_uid(same))
+
+
+@pytest.mark.parametrize("a, b, near", [
+    ("R2-0042", "R2-0043", True),     # one wrong
+    ("R2-0042", "R2-042", True),      # one missing
+    ("R2-0042", "R2-00422", True),    # one extra
+    ("R2-0042", "R2-0024", True),     # two swapped
+    ("R2-0042", "R2-0911", False),    # three apart
+    ("R2-0042", "r2-0042^", False),   # the same, ignoring case and ^
+    ("", "R2", False),
+])
+def test_near_miss(a, b, near):
+    assert checks.near_miss(a, b) is near
+
+
+def test_the_name_used_as_the_id_is_not_logged(env, caplog):
+    import logging
+    caplog.set_level(logging.DEBUG)
+    scan(env, n=1, patient_id="", patient_name="DONOTLOG^NAME")
+    scan(env, n=1, patient_id="DONOTLOG^NAMF", patient_name="DONOTLOG^NAME")
+    organiser(env).follow()
+    assert "DONOTLOG" not in caplog.text
+
+
+def test_rewriting_the_patient_id_changes_no_other_byte():
+    from hyperwheel.organiser import with_patient_id
+    _, data = make_dicom(generate_uid(), generate_uid(), patient_id="")
+    assert with_patient_id(data, "") == data  # written back as read: only the ID's own bytes can change
+    assert pydicom.dcmread(io.BytesIO(with_patient_id(data, "R2-0042"))).PatientID == "R2-0042"
+
+
+def test_a_session_part_of_which_went_with_the_blank_id_isnt_split(env, monkeypatch):
+    monkeypatch.setattr("hyperwheel.checks.id_from_name", lambda info: None)  # as the release before this one
+    uid = scan(env, n=1, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    monkeypatch.undo()
+    scan(env, n=1, study_uid=uid, patient_id="", patient_name="R2-0042")  # a late image, after the update
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert [d.get("PatientID") for d in staged(env, study)] == ["", ""] and study.patient_id == ""
+    assert "PATIENT_ID_FROM_NAME" not in codes(env, study)
+
+
+def test_a_name_the_file_cant_hold_is_not_written_as_question_marks(env):
+    uid = scan(env, n=1, patient_id="", patient_name="Zoë")  # the file declares no character set
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    f = env.store.files(study.id, kind="dicom")[0]
+    assert Path(f.path).read_bytes() == env.orthanc.instances[f.orthanc_instance_id][0]
+    assert "PATIENT_ID_NOT_FILLED" in codes(env, study) and study.state == "ready"
+
+
+@pytest.mark.parametrize("name", ["", "^ ^", "0", "A" * 65, "R2\\0042"])
+def test_a_name_that_cant_be_an_id_isnt_used(name):
+    from hyperwheel.dicominfo import InstanceInfo
+    fields = {f: None for f in InstanceInfo.__dataclass_fields__}
+    assert checks.id_from_name(InstanceInfo(**{**fields, "patient_id": "", "patient_name": name})) is None
+    assert checks.id_from_name(InstanceInfo(**{**fields, "patient_id": "0", "patient_name": " R2-0042^"})) == "R2-0042"
+
+
+def test_with_both_the_typo_and_the_name_id_flag_only_the_typo_one_shows(env):
+    env.routing = Routing(projects={PROJECT: replace(env.routing.projects[PROJECT], patient_id_pattern=r"R2-\d{4}")})
+    typo = scan(env, n=1, patient_id="R2-0042", patient_name="R2-0043")
+    other = scan(env, n=1, patient_id="R2-0051", patient_name="R2-7777^Baby")  # far apart: the name-ID flag
+    organiser(env).follow()
+    assert codes(env, env.store.study_by_uid(typo)) == {"PATIENT_ID_NAME_TYPO"}
+    assert codes(env, env.store.study_by_uid(other)) == {"PATIENT_ID_NAME_DIFFER"}
+
+
+def test_a_qc_form_after_archiving_has_the_id_that_went_to_grip(env):
+    from hyperwheel import qc
+    filled, plain = (scan(env, n=1, patient_id="", patient_name="R2-0042"),
+                     scan(env, n=1, patient_id="0", patient_name="^ ^"))
+    organiser(env).follow()
+    out = {}
+    for uid in (filled, plain):
+        study = env.store.study_by_uid(uid)
+        f = env.store.files(study.id, kind="dicom")[0]
+        env.store.keep_for_qc(f.orthanc_instance_id, study.id, f.series_uid, env.clock() + 86400)
+        before = qc.patient_id(env.store, study, env.orthanc)
+        study = env.store.update_study(study.id, patient_id=None, patient_name=None)  # as when archived
+        out[uid] = (before, qc.patient_id(env.store, study, env.orthanc))
+    assert out[filled] == ("R2-0042", "R2-0042")
+    assert out[plain] == ("0", "0")  # not filled in, so as the scanner sent it
+
+
+def test_a_filled_in_session_sent_again_after_archiving_is_filled_in_again(env):
+    from hyperwheel import qc
+    uid = scan(env, n=1, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    f = env.store.files(study.id, kind="dicom")[0]
+    for state in ("sending", "confirmed", "deleted"):
+        env.store.move_file(f.id, state)
+    env.store.keep_for_qc(f.orthanc_instance_id, study.id, f.series_uid, env.clock() + 86400)
+    study = env.store.update_study(study.id, patient_id=None, patient_name=None)  # as when archived
+    assert qc.patient_id(env.store, study, env.orthanc) == "R2-0042"
+    env.orthanc.receive(env.orthanc.instances[f.orthanc_instance_id][0])  # sent again from the scanner
+    env.orthanc.stable(uid)
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert pydicom.dcmread(f.path).PatientID == "R2-0042" and study.patient_id == "R2-0042"
+    assert codes(env, study) == {"PATIENT_ID_FROM_NAME"}
+
+
+def test_a_qc_form_of_a_session_that_wasnt_filled_in_keeps_the_scanners_id(env, monkeypatch):
+    from hyperwheel import qc
+    monkeypatch.setattr("hyperwheel.checks.id_from_name", lambda info: None)  # as the release before this one
+    uid = scan(env, n=1, patient_id="0", patient_name="R2-0042")
+    organiser(env).follow()
+    monkeypatch.undo()
+    study = env.store.study_by_uid(uid)
+    f = env.store.files(study.id, kind="dicom")[0]
+    env.store.keep_for_qc(f.orthanc_instance_id, study.id, f.series_uid, env.clock() + 86400)
+    study = env.store.update_study(study.id, patient_id=None, patient_name=None)  # as when archived
+    assert qc.patient_id(env.store, study, env.orthanc) == "0"  # as it went to GRIP
+
+
+def test_an_image_with_its_own_id_in_a_filled_in_session_keeps_it(env):
+    uid = generate_uid()
+    series = generate_uid()
+    for pid, acq in (("", "133410"), ("R2-0099", "133411")):  # the first image blank, a later one not
+        env.orthanc.receive(make_dicom(uid, series, acq=acq, patient_id=pid, patient_name="R2-0042")[1])
+    env.orthanc.stable(uid)
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert sorted(d.PatientID for d in staged(env, study)) == ["R2-0042", "R2-0099"]

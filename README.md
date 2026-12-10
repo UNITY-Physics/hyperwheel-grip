@@ -2,7 +2,8 @@
 
 Upload pipeline for the UNITY network. It runs on a Raspberry Pi 5 attached to
 each Hyperfine Swoop scanner, receives the scanner's DICOM, pulls the raw
-research data (RRDF) and uploads both, unchanged, to the right GRIP project.
+research data (RRDF) and uploads both to the right GRIP project, unchanged but
+for one thing: a blank Patient ID is filled in from the Patient Name.
 Local files are deleted only after GRIP confirms each one.
 
 Status: in development. See [docs/design.md](docs/design.md).

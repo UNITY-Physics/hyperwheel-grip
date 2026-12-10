@@ -290,7 +290,9 @@ def snapshot(store: Store, site: SiteConfig, routing: Routing, *, now: float,
             "state": (HELD_TEXT if s.state == "held" else REFUSED_TEXT if any(f.state == "refused" for f in files)
                       else "Transferring" if strip else "On GRIP"),
             "strip": strip,
-            "flags": [{"level": f.level, "text": f.detail} for f in flags],
+            # {id} and {name}: the session's own, filled in here so no flag keeps patient data.
+            "flags": [{"level": f.level, "text": f.detail.replace("{id}", s.patient_id or "")
+                       .replace("{name}", s.patient_name or "")} for f in flags],
             "series": series,
             "rrdf_files": rrdf_files,
             # shortcut: kept for pages opened on 0.1.26, which have no reload. Remove in the release after 0.1.28.

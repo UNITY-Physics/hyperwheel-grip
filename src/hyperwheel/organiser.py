@@ -16,10 +16,13 @@ handled twice after a restart (and handling one twice is harmless).
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
+
+import pydicom
 
 from . import checks
 from .config import Project, Routing, SiteConfig
@@ -202,16 +205,30 @@ class Organiser:
 
         if study.project is None:
             study = self.store.update_study(study.id, project=project.name)
+        filled = checks.id_from_name(infos[0])
+        if filled and self.store.files(study.id, kind="dicom") and not any(
+                f.code == "PATIENT_ID_FROM_NAME" for f in self.store.open_flags(study_id=study.id)):
+            # Images of it already went with the blank ID (staged before this release): the rest go the same way,
+            # not split. Its flag (kept after archiving) says it was filled in, so a resend is filled in again.
+            filled = None
+        if filled and study.patient_id != filled:
+            study = self.store.update_study(study.id, patient_id=filled)
+            log.info("study %s: the Patient ID was blank, so the Patient Name is sent as the ID", uid)
+        staged = []
         for iid, info in instances:
             try:
-                self._stage(study, project, iid, info)
+                staged.append(self._stage(study, project, iid, info, filled))
             except OrthancNotFound:
                 log.info("study %s: instance %s no longer in Orthanc, skipped", uid, iid)
+        # Images sent with the ID blank although it was filled in: still so until each is staged again, filled in.
+        not_filled = "not filled" in staged or (
+            "already" in staged and any(f.code == "PATIENT_ID_NOT_FILLED" for f in self.store.open_flags(study_id=study.id)))
 
         if study.state == "stable":
             study = self.store.move_study(study.id, "checking")
         if study.state in ("checking", "held"):
-            checks.apply(self.store, study, checks.study_issues(self.store, study, infos, self.site, project),
+            checks.apply(self.store, study, checks.study_issues(self.store, study, infos, self.site, project, filled,
+                                                                 not_filled),
                          [c for c in checks.STUDY_CHECK_CODES if c != "MIXED_LOGINS"])
             self.store.clear_study_flags(study.id, ["MIXED_LOGINS"])
             if not any(f.level == "hold" for f in self.store.open_flags(study_id=study.id) if f.file_id is None):
@@ -236,13 +253,24 @@ class Organiser:
         self.store.move_study(study.id, "purged", patient_id=None, patient_name=None, patient_sex=None,
                               patient_birth_date=None, operators_name=None)
 
-    def _stage(self, study: Study, project: Project, instance_id: str, info: InstanceInfo) -> None:
+    def _stage(self, study: Study, project: Project, instance_id: str, info: InstanceInfo,
+               filled: str | None = None) -> str:
+        """Stages one image. Returns "already" (staged before), "staged" or "not filled" (sent with the ID blank
+        although it was filled in)."""
         existing = next(iter(f for f in self.store.files(study.id, kind="dicom") if f.sop_uid == info.sop_uid), None)
         if existing is not None and existing.state != "deleted":
-            return  # already staged (Orthanc keeps one copy per SOP Instance UID)
+            return "already"  # already staged (Orthanc keeps one copy per SOP Instance UID)
         if existing is not None and self.store.is_qc_copy(instance_id):
-            return  # on GRIP, and kept in Orthanc for visual QC: not sent again
+            return "already"  # on GRIP, and kept in Orthanc for visual QC: not sent again
         data = self.orthanc.instance_file(instance_id)
+        result = "staged"
+        if filled and (info.patient_id or "").strip() in ("", "0"):
+            try:
+                data = with_patient_id(data, filled)
+            except Exception as e:  # sent as it came, with a flag: never held back for this
+                log.warning("study %s: the Patient ID couldn't be filled in in one image (%s). It is sent as it "
+                            "came", study.study_uid, type(e).__name__)
+                result = "not filled"
         folder = self.site.staging_dir / project.name / study.study_uid / "DICOM"
         path = folder / f"{info.sop_uid}.dcm"
         _write_durably(path, data)
@@ -257,6 +285,7 @@ class Organiser:
             # The scanner sent an instance again after it was uploaded: upload it again.
             self.store.move_file(existing.id, "staged", **fields)
             self.store.update_descriptive(existing.id, **descriptive)
+        return result
 
     # ---- housekeeping --------------------------------------------------------------
 
@@ -299,6 +328,19 @@ class Organiser:
                         self.on_stable_study(orthanc_id)
                 except OrthancError as e:
                     log.error("study %s: Orthanc didn't answer (%s). Will try again", study.study_uid, e)
+
+
+def with_patient_id(data: bytes, patient_id: str) -> bytes:
+    """The same DICOM file with only its Patient ID changed: every UID, tag and the pixel data as they were."""
+    ds = pydicom.dcmread(io.BytesIO(data))
+    if not patient_id.isascii() and "SpecificCharacterSet" not in ds:
+        raise ValueError("the name has characters the file declares no character set for")
+    ds.PatientID = patient_id
+    out = io.BytesIO()
+    ds.save_as(out, enforce_file_format=False)  # written like the original (its preamble and transfer syntax)
+    if pydicom.dcmread(io.BytesIO(out.getvalue())).PatientID != patient_id:  # e.g. written as ??? in its charset
+        raise ValueError("the ID doesn't read back as written")
+    return out.getvalue()
 
 
 def _iso(when) -> str | None:
