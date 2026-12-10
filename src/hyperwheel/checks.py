@@ -5,8 +5,11 @@ study; a bad UID is held on its own). Everything
 else is a flag for the data manager: the data still goes to GRIP unchanged,
 because data managers fix subjects and sessions in GRIP.
 
-Flag texts are written for data managers and carry no patient data; the
-dashboard shows the ID next to them.
+Flag texts are written for data managers and carry no patient data: {id} and {name} in a text are filled in
+from the session by the Upload Monitor, so nothing is kept in a flag once the session's details are dropped.
+
+One change is made: a blank Patient ID (or 0) is filled in from the Patient Name, which the scanner always has
+(``id_from_name``). Only Patient ID changes, in the staged copy, so every UID still matches the RRDF.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from .state import Store, Study
 STUDY_CHECK_CODES = (
     "MIXED_LOGINS", "BLANK_PATIENT_ID", "PATIENT_ID_SPACES", "PATIENT_ID_PATTERN", "PATIENT_ID_NAME_DIFFER",
     "PHANTOM_UNDER_PARTICIPANT_ID", "PARTICIPANT_UNDER_PHANTOM_ID", "SAME_ID_SAME_DAY", "DEMOGRAPHICS_DIFFER",
+    "PATIENT_ID_FROM_NAME", "PATIENT_ID_NAME_TYPO",
 )
 # Flags about missing raw data, which the Pi no longer raises: DICOM and raw data go to GRIP separately and
 # aren't coupled there, and timestamps between series and raw files don't always line up. Whatever raw data
@@ -52,13 +56,51 @@ def mixed_logins(instances: list[InstanceInfo]) -> Issue | None:
     return None
 
 
+def id_from_name(info: InstanceInfo) -> str | None:
+    """The Patient ID to send when the scanner's is blank or 0: the Patient Name as typed, trimmed, with ^ at its
+    ends removed. None when the ID isn't blank, or the name can't be a Patient ID (empty, over 64 characters, a
+    backslash or a control character): the session is then sent as it came, with the blank-ID flag."""
+    if (info.patient_id or "").strip() not in ("", "0"):
+        return None
+    name = _ends(info.patient_name or "")
+    if not name or name == "0" or len(name) > 64 or "\\" in name or not name.isprintable():
+        return None
+    return name
+
+
+def _ends(text: str) -> str:
+    return re.sub(r"^[\s^]+|[\s^]+$", "", text)
+
+
+def near_miss(a: str, b: str) -> bool:
+    """One or two characters apart (a wrong, missing, extra or swapped character), ignoring case and ^ and spaces
+    at the ends. The same text isn't a near miss."""
+    a, b = _ends(a).lower(), _ends(b).lower()
+    if not a or not b or a == b or abs(len(a) - len(b)) > 2 or max(len(a), len(b)) > 64:
+        return False
+    # Optimal string alignment distance: edits, with two neighbours swapped counting as one.
+    d = [[i + j if i * j == 0 else 0 for j in range(len(b) + 1)] for i in range(len(a) + 1)]
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] != b[j - 1]))
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[-1][-1] <= 2
+
+
 def study_issues(store: Store, study: Study, instances: list[InstanceInfo], site: SiteConfig,
                  project: Project) -> list[Issue]:
     issues: list[Issue] = []
     first = instances[0]
-    pid = first.patient_id or ""
+    filled = id_from_name(first)
+    pid = filled or first.patient_id or ""
     clean = pid.strip()
 
+    if filled:
+        issues.append(Issue("PATIENT_ID_FROM_NAME", "The ID was blank, so the Pi used the name field: {id}."))
+    elif clean and near_miss(clean, first.patient_name or ""):
+        issues.append(Issue("PATIENT_ID_NAME_TYPO", "The ID {id} and the name {name} nearly match. One may have "
+                            "a typo: check which is right."))
     if clean == "0":
         # Some scanner software sends 0 when the field is left empty. It's sent unchanged.
         issues.append(Issue("BLANK_PATIENT_ID", "The ID is blank (the scanner sent 0). Please move this "

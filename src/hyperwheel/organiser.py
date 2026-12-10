@@ -16,10 +16,13 @@ handled twice after a restart (and handling one twice is harmless).
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
+
+import pydicom
 
 from . import checks
 from .config import Project, Routing, SiteConfig
@@ -202,9 +205,13 @@ class Organiser:
 
         if study.project is None:
             study = self.store.update_study(study.id, project=project.name)
+        filled = checks.id_from_name(infos[0])
+        if filled and study.patient_id != filled:
+            study = self.store.update_study(study.id, patient_id=filled)
+            log.info("study %s: the Patient ID was blank, so the Patient Name is sent as the ID", uid)
         for iid, info in instances:
             try:
-                self._stage(study, project, iid, info)
+                self._stage(study, project, iid, info, filled)
             except OrthancNotFound:
                 log.info("study %s: instance %s no longer in Orthanc, skipped", uid, iid)
 
@@ -236,13 +243,23 @@ class Organiser:
         self.store.move_study(study.id, "purged", patient_id=None, patient_name=None, patient_sex=None,
                               patient_birth_date=None, operators_name=None)
 
-    def _stage(self, study: Study, project: Project, instance_id: str, info: InstanceInfo) -> None:
+    def _stage(self, study: Study, project: Project, instance_id: str, info: InstanceInfo,
+               filled: str | None = None) -> None:
         existing = next(iter(f for f in self.store.files(study.id, kind="dicom") if f.sop_uid == info.sop_uid), None)
         if existing is not None and existing.state != "deleted":
             return  # already staged (Orthanc keeps one copy per SOP Instance UID)
         if existing is not None and self.store.is_qc_copy(instance_id):
             return  # on GRIP, and kept in Orthanc for visual QC: not sent again
         data = self.orthanc.instance_file(instance_id)
+        if filled and (info.patient_id or "").strip() in ("", "0"):
+            try:
+                data = with_patient_id(data, filled)
+            except Exception as e:  # sent as it came, with a flag: never held back for this
+                log.warning("study %s: the Patient ID couldn't be filled in in one image (%s). It is sent as it "
+                            "came", study.study_uid, type(e).__name__)
+                self.store.raise_flag("PATIENT_ID_NOT_FILLED", "The ID was blank and the Pi couldn't fill it in "
+                                      "from the name in every image. Those are sent with the ID blank. Please "
+                                      "move them to the right subject in GRIP.", study_id=study.id)
         folder = self.site.staging_dir / project.name / study.study_uid / "DICOM"
         path = folder / f"{info.sop_uid}.dcm"
         _write_durably(path, data)
@@ -299,6 +316,15 @@ class Organiser:
                         self.on_stable_study(orthanc_id)
                 except OrthancError as e:
                     log.error("study %s: Orthanc didn't answer (%s). Will try again", study.study_uid, e)
+
+
+def with_patient_id(data: bytes, patient_id: str) -> bytes:
+    """The same DICOM file with only its Patient ID changed: every UID, tag and the pixel data as they were."""
+    ds = pydicom.dcmread(io.BytesIO(data))
+    ds.PatientID = patient_id
+    out = io.BytesIO()
+    ds.save_as(out, enforce_file_format=False)  # written like the original (its preamble and transfer syntax)
+    return out.getvalue()
 
 
 def _iso(when) -> str | None:
