@@ -45,10 +45,11 @@ log = logging.getLogger("hyperwheel.qc")
 
 PORT = 8444
 ROOT = "/qc"
-# The form's example pictures, shipped with the release so they load without internet (see qc_examples/README.md).
+# The form's example pictures, shipped with the release so they load without internet. They aren't covered by
+# this repository's licence (copied with permission).
 EXAMPLES = Path(__file__).parent / "qc_examples"
 EXAMPLE_FILES = {f.name: f for f in EXAMPLES.iterdir() if f.suffix in (".png", ".jpg")} if EXAMPLES.is_dir() else {}
-EXAMPLE_SOURCE = "https://raw.githubusercontent.com/Nialljb/fw-QC/"
+EXAMPLE_SOURCE = "https://raw.githubusercontent.com/"
 COOKIE = "hyperwheel_qc"
 MAX_SUBMIT = 256 * 1024
 _ORTHANC_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{8}){4}")
@@ -544,7 +545,7 @@ def _window(tags: dict) -> dict:
 
 
 def _local(url: str) -> str:
-    """A picture of the form's that the release ships: from the Pi itself (the page shows it over the viewer)."""
+    """A picture of the form's (by its file name) that the release ships: from the Pi itself, shown over the viewer."""
     name = url.rsplit("/", 1)[-1]
     return f"{ROOT}/examples/{name}" if url.startswith(EXAMPLE_SOURCE) and name in EXAMPLE_FILES else url
 

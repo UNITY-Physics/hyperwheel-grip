@@ -576,7 +576,7 @@ def test_the_password_alone_opens_its_dataset_and_nothing_else_on_the_pi(served)
 
 def test_the_forms_example_pictures_come_from_the_pi_itself(served):
     port, _, _ = served
-    source = "https://raw.githubusercontent.com/Nialljb/fw-QC/"
+    source = "https://raw.githubusercontent.com/someone/qc-pictures/"
     assert qcpage._local(source + "main/motion.png") == "/qc/examples/motion.png"
     assert qcpage._local(source + "48d8a633c7dc55e52421794a04c76202143cc586/FOV.jpg") == "/qc/examples/FOV.jpg"
     for elsewhere in ("https://example.org/motion.png", source + "main/not-shipped.png"):
