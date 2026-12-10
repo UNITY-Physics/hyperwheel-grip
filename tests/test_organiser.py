@@ -586,3 +586,46 @@ def test_a_qc_form_after_archiving_has_the_id_that_went_to_grip(env):
         out[uid] = (before, qc.patient_id(env.store, study, env.orthanc))
     assert out[filled] == ("R2-0042", "R2-0042")
     assert out[plain] == ("0", "0")  # not filled in, so as the scanner sent it
+
+
+def test_a_filled_in_session_sent_again_after_archiving_is_filled_in_again(env):
+    from hyperwheel import qc
+    uid = scan(env, n=1, patient_id="", patient_name="R2-0042")
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    f = env.store.files(study.id, kind="dicom")[0]
+    for state in ("sending", "confirmed", "deleted"):
+        env.store.move_file(f.id, state)
+    env.store.keep_for_qc(f.orthanc_instance_id, study.id, f.series_uid, env.clock() + 86400)
+    study = env.store.update_study(study.id, patient_id=None, patient_name=None)  # as when archived
+    assert qc.patient_id(env.store, study, env.orthanc) == "R2-0042"
+    env.orthanc.receive(env.orthanc.instances[f.orthanc_instance_id][0])  # sent again from the scanner
+    env.orthanc.stable(uid)
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert pydicom.dcmread(f.path).PatientID == "R2-0042" and study.patient_id == "R2-0042"
+    assert codes(env, study) == {"PATIENT_ID_FROM_NAME"}
+
+
+def test_a_qc_form_of_a_session_that_wasnt_filled_in_keeps_the_scanners_id(env, monkeypatch):
+    from hyperwheel import qc
+    monkeypatch.setattr("hyperwheel.checks.id_from_name", lambda info: None)  # as the release before this one
+    uid = scan(env, n=1, patient_id="0", patient_name="R2-0042")
+    organiser(env).follow()
+    monkeypatch.undo()
+    study = env.store.study_by_uid(uid)
+    f = env.store.files(study.id, kind="dicom")[0]
+    env.store.keep_for_qc(f.orthanc_instance_id, study.id, f.series_uid, env.clock() + 86400)
+    study = env.store.update_study(study.id, patient_id=None, patient_name=None)  # as when archived
+    assert qc.patient_id(env.store, study, env.orthanc) == "0"  # as it went to GRIP
+
+
+def test_an_image_with_its_own_id_in_a_filled_in_session_keeps_it(env):
+    uid = generate_uid()
+    series = generate_uid()
+    for pid, acq in (("", "133410"), ("R2-0099", "133411")):  # the first image blank, a later one not
+        env.orthanc.receive(make_dicom(uid, series, acq=acq, patient_id=pid, patient_name="R2-0042")[1])
+    env.orthanc.stable(uid)
+    organiser(env).follow()
+    study = env.store.study_by_uid(uid)
+    assert sorted(d.PatientID for d in staged(env, study)) == ["R2-0042", "R2-0099"]

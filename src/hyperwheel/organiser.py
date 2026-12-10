@@ -206,8 +206,11 @@ class Organiser:
         if study.project is None:
             study = self.store.update_study(study.id, project=project.name)
         filled = checks.id_from_name(infos[0])
-        if filled and study.patient_id != filled and self.store.files(study.id, kind="dicom"):
-            filled = None  # images of it already went with the blank ID: the rest go the same way, not split
+        if filled and self.store.files(study.id, kind="dicom") and not any(
+                f.code == "PATIENT_ID_FROM_NAME" for f in self.store.open_flags(study_id=study.id)):
+            # Images of it already went with the blank ID (staged before this release): the rest go the same way,
+            # not split. Its flag (kept after archiving) says it was filled in, so a resend is filled in again.
+            filled = None
         if filled and study.patient_id != filled:
             study = self.store.update_study(study.id, patient_id=filled)
             log.info("study %s: the Patient ID was blank, so the Patient Name is sent as the ID", uid)
